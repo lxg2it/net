@@ -27,11 +27,13 @@ export interface NetArticle {
   matched_interests: string[] | null;
 }
 
-export type ReadState = 'unread' | 'read' | 'saved';
+export type ReadState = 'unread' | 'read';
 
 export interface NetReadState {
   article_id: string;
   state: ReadState;
+  /** Independent of `state`: a saved article can be read or unread. */
+  saved: number;
   read_at: string | null;
   created_at: string;
   updated_at: string;
@@ -47,6 +49,7 @@ export interface NetInterest {
 // API response types
 export interface ArticleListItem extends NetArticle {
   state: ReadState;
+  saved: boolean;
   read_at: string | null;
   source_label: string;
 }

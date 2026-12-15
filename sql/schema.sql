@@ -54,20 +54,24 @@ CREATE TABLE IF NOT EXISTS net_article_tombstones (
     purged_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- The read_state primary key leads with user_id, so lookups by article_id
--- (cascade, retention) had no index and scanned the table per row.
-CREATE INDEX IF NOT EXISTS idx_net_read_state_article ON net_read_state(article_id);
-
--- Read state for articles (per-user)
+-- Read state for articles (per-user). READ and SAVED are independent: reading
+-- an article you saved leaves it saved (both used to be one exclusive `state`,
+-- so a swipe over a saved article quietly destroyed the save).
 CREATE TABLE IF NOT EXISTS net_read_state (
     user_id TEXT NOT NULL REFERENCES net_users(id) ON DELETE CASCADE DEFAULT 'default',
     article_id TEXT NOT NULL REFERENCES net_articles(id) ON DELETE CASCADE,
-    state TEXT NOT NULL DEFAULT 'unread' CHECK (state IN ('unread', 'read', 'saved')),
+    state TEXT NOT NULL DEFAULT 'unread' CHECK (state IN ('unread', 'read')),
+    saved INTEGER NOT NULL DEFAULT 0 CHECK (saved IN (0, 1)),
     read_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, article_id)
 );
+
+-- The read_state primary key leads with user_id, so lookups by article_id
+-- (cascade, retention) had no index and scanned the table per row. (Declared
+-- after the table: before it, a fresh database failed to initialise.)
+CREATE INDEX IF NOT EXISTS idx_net_read_state_article ON net_read_state(article_id);
 
 -- User interest profiles (per-user keyword overrides)
 CREATE TABLE IF NOT EXISTS net_user_interests (

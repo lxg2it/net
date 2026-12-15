@@ -3,7 +3,7 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken, getFeedSnapshot, countNewSince } from './db';
+import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnsaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken, getFeedSnapshot, countNewSince } from './db';
 import type { DashboardState } from './db';
 import { runFetchAll } from '../fetchers/orchestrator';
 import type { DashboardData } from '../types';
@@ -186,7 +186,8 @@ type DashboardArticle = DashboardData['articles'][number];
 function serializeArticles(rows: ReturnType<typeof getDashboardArticles>): DashboardArticle[] {
   return rows.map(a => ({
     ...a,
-    state: a.state as 'unread' | 'read' | 'saved',
+    state: a.state as 'unread' | 'read',
+    saved: !!a.saved,
     matched_interests: typeof a.matched_interests === 'string'
       ? JSON.parse(a.matched_interests)
       : a.matched_interests,
@@ -334,7 +335,9 @@ app.post('/api/mark-unread', (req, res) => {
   }
 });
 
-// POST /api/save — save article(s)
+// POST /api/save — save article(s). Saving and reading are independent: this
+// leaves the article's read state alone, and marking it read later leaves it
+// saved.
 app.post('/api/save', (req, res) => {
   try {
     const { article_ids } = req.body;
@@ -345,6 +348,22 @@ app.post('/api/save', (req, res) => {
       markSaved(id, req.userId!);
     }
     res.json({ saved: article_ids.length });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/unsave — take article(s) off the saved list, leaving read state alone
+app.post('/api/unsave', (req, res) => {
+  try {
+    const { article_ids } = req.body;
+    if (!article_ids || !Array.isArray(article_ids)) {
+      return res.status(400).json({ error: 'article_ids array required' });
+    }
+    for (const id of article_ids) {
+      markUnsaved(id, req.userId!);
+    }
+    res.json({ unsaved: article_ids.length });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

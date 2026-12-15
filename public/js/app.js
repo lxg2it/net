@@ -47,8 +47,8 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 // --- Undo ---
-// The last article marked read, and the state it had before, so Undo puts it
-// back as it was: an article that was saved returns to saved, not unread.
+// The last article marked read, so Undo puts its read state back to unread.
+// Saved-ness is not part of it: marking read never changes it.
 let lastRead = null;
 let undoToastTimer = null;
 const UNDO_TOAST_MS = 10000;
@@ -59,7 +59,7 @@ function setupUndo() {
 }
 
 function recordUndo(art) {
-  lastRead = { id: art.id, prevState: art.state === 'saved' ? 'saved' : 'unread' };
+  lastRead = { id: art.id };
   showUndoToast(art.title);
 }
 
@@ -87,13 +87,8 @@ async function undoLastRead() {
   if (!item) return;
   hideUndoToast();
   const art = articles.find(a => a.id === item.id);
-  if (item.prevState === 'saved') {
-    await saveArticle([item.id]);
-    if (art) setArticleState(art, 'saved');
-  } else {
-    await markUnread([item.id]);
-    if (art) setArticleState(art, 'unread');
-  }
+  await markUnread([item.id]);
+  if (art) setArticleState(art, 'unread', art.saved);
   renderArticles();
 }
 
@@ -152,12 +147,13 @@ async function copyArticleLink(url) {
   showFlash(ok ? 'Link copied' : 'Could not copy the link');
 }
 
-// Mark one article read, remembering how to put it back
+// Mark one article read, remembering how to put it back. A saved article
+// stays saved: the two are independent.
 async function markArticleRead(art) {
   if (!art || art.state === 'read') return;
   recordUndo(art);
   await markRead([art.id]);
-  setArticleState(art, 'read');
+  setArticleState(art, 'read', art.saved);
 }
 
 // --- Admin: user management ---
@@ -433,6 +429,14 @@ async function saveArticle(ids) {
   });
 }
 
+async function unsaveArticle(ids) {
+  await fetch(`${API}/unsave`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ article_ids: ids }),
+  });
+}
+
 async function triggerFetch() {
   const emptyEl = document.getElementById('empty');
   emptyEl.innerHTML = '<p>Fetching from all sources…</p>';
@@ -455,22 +459,26 @@ function updateStats() {
 }
 
 // How the server counts these: everything not marked read counts as unread
-// (a saved article stays in the unread feed until it is read).
-function stateCounts(state) {
-  return { unread: state !== 'read' ? 1 : 0, saved: state === 'saved' ? 1 : 0 };
+// (a saved article stays in the unread feed until it is read), and saved is
+// its own list — an article can be read and saved at the same time.
+function stateCounts(state, saved) {
+  return { unread: state !== 'read' ? 1 : 0, saved: saved ? 1 : 0 };
 }
 
-// Change an article's state locally and keep the header counts in step
-function setArticleState(art, newState) {
-  const before = stateCounts(art.state);
-  const after = stateCounts(newState);
+// Change an article's read state and saved-ness locally and keep the header
+// counts in step. Both are passed every time so neither can drift from what
+// the server now holds.
+function setArticleState(art, newState, newSaved) {
+  const before = stateCounts(art.state, art.saved);
+  const after = stateCounts(newState, newSaved);
   stats.unread += after.unread - before.unread;
   stats.saved += after.saved - before.saved;
   art.state = newState;
+  art.saved = !!newSaved;
   if (newState === 'read') art.read_at = new Date().toISOString();
   else if (newState === 'unread') art.read_at = null;
-  // The undo offer names one article and one state; if that article is moved
-  // again by another route (unmarked, unsaved), the offer is stale.
+  // The undo offer names one article and one change; if that article is no
+  // longer read, the offer is stale.
   if (lastRead && lastRead.id === art.id && newState !== 'read') hideUndoToast();
 }
 
@@ -563,7 +571,7 @@ function filterArticles() {
   if (currentFilter === 'unread') {
     filtered = filtered.filter(a => a.state !== 'read');
   } else if (currentFilter === 'saved') {
-    filtered = filtered.filter(a => a.state === 'saved');
+    filtered = filtered.filter(a => a.saved);
   }
 
   if (currentSource) {
@@ -629,26 +637,26 @@ function renderArticles() {
       if (!art) return;
       if (art.state === 'read') {
         await markUnread([id]);
-        setArticleState(art, 'unread');
+        setArticleState(art, 'unread', art.saved);
       } else {
         await markArticleRead(art);
       }
       renderArticles();
     });
 
-    // Save button: save, or unsave back to unread. Unsaving used to mark the
-    // article read, so taking something off the saved list also lost it from
-    // the feed — the star only ever toggles saved-ness.
+    // Save button: the star only ever toggles saved-ness. Reading or unreading
+    // an article leaves it alone, and unsaving says nothing about whether it
+    // has been read.
     card.querySelector('.save-btn')?.addEventListener('click', async (e) => {
       e.stopPropagation();
       const art = articles.find(a => a.id === id);
       if (!art) return;
-      if (art.state === 'saved') {
-        await markUnread([id]);
-        setArticleState(art, 'unread');
+      if (art.saved) {
+        await unsaveArticle([id]);
+        setArticleState(art, art.state, false);
       } else {
         await saveArticle([id]);
-        setArticleState(art, 'saved');
+        setArticleState(art, art.state, true);
       }
       renderArticles();
     });
@@ -677,7 +685,7 @@ function resetFilters() {
 
 function renderArticle(a) {
   const isRead = a.state === 'read';
-  const isSaved = a.state === 'saved';
+  const isSaved = !!a.saved;
   const timeAgo = formatTimeAgo(a.published_at || a.fetched_at);
   const sourceType = getSourceType(a.source_id);
   const interests = a.matched_interests || [];

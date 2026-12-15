@@ -255,6 +255,55 @@ function runMigrations(): void {
     migrated = true;
   }
 
+  // Migration 6: saved becomes independent of read state.
+  // Reading and saving were one exclusive `state` column ('unread' | 'read' |
+  // 'saved'), so marking a saved article read overwrote the save: the article
+  // left the saved view and nothing recorded that it had ever been in it.
+  // A saved row was never read (read_at NULL), so it migrates to state
+  // 'unread' with saved = 1.
+  try {
+    d.run('SELECT saved FROM net_read_state LIMIT 1');
+  } catch {
+    try {
+      d.run('BEGIN');
+      d.run('ALTER TABLE net_read_state RENAME TO net_read_state_v1');
+      d.run(`
+        CREATE TABLE net_read_state (
+          user_id TEXT NOT NULL REFERENCES net_users(id) ON DELETE CASCADE DEFAULT 'default',
+          article_id TEXT NOT NULL REFERENCES net_articles(id) ON DELETE CASCADE,
+          state TEXT NOT NULL DEFAULT 'unread' CHECK (state IN ('unread', 'read')),
+          saved INTEGER NOT NULL DEFAULT 0 CHECK (saved IN (0, 1)),
+          read_at TIMESTAMP,
+          created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY (user_id, article_id)
+        )
+      `);
+      // Only rows whose article still exists: foreign keys were not actually
+      // enforced until the PRAGMA was reapplied after each export (2026-12-16),
+      // so this table can hold rows for articles since deleted (one on the live
+      // database). They join to nothing and the new table would refuse them.
+      d.run(`
+        INSERT INTO net_read_state (user_id, article_id, state, saved, read_at, created_at, updated_at)
+        SELECT rs.user_id, rs.article_id,
+               CASE WHEN rs.state = 'saved' THEN 'unread' ELSE rs.state END,
+               CASE WHEN rs.state = 'saved' THEN 1 ELSE 0 END,
+               rs.read_at, rs.created_at, rs.updated_at
+          FROM net_read_state_v1 rs
+         WHERE EXISTS (SELECT 1 FROM net_articles a WHERE a.id = rs.article_id)
+           AND EXISTS (SELECT 1 FROM net_users u WHERE u.id = rs.user_id)
+      `);
+      d.run('DROP TABLE net_read_state_v1');
+      // Dropped with the old table, and INDEX names are global
+      d.run('CREATE INDEX IF NOT EXISTS idx_net_read_state_article ON net_read_state(article_id)');
+      d.run('COMMIT');
+      migrated = true;
+    } catch (err) {
+      try { d.run('ROLLBACK'); } catch { /* no transaction left to roll back */ }
+      throw err;
+    }
+  }
+
   if (migrated) saveDb();
 }
 
@@ -402,7 +451,7 @@ export function purgeOldArticles(
       JOIN ranked r ON r.id = a.id
       WHERE julianday(a.fetched_at) < julianday(?)
         AND r.rn > ?
-        AND a.id NOT IN (SELECT article_id FROM net_read_state WHERE state = 'saved')
+        AND a.id NOT IN (SELECT article_id FROM net_read_state WHERE saved = 1)
     )`;
 
   const count = execOne<{ c: number }>(`${cte} SELECT COUNT(*) AS c FROM doomed`, [cutoff, keepPerSource]);
@@ -519,30 +568,45 @@ export function ensureReadState(articleId: string, userId: string = DEFAULT_USER
   );
 }
 
+// Read state and saved-ness are two independent things a row carries, so each
+// writer touches only its own half: an UPSERT onto the existing row rather
+// than INSERT OR REPLACE, which would set the other half back to its default
+// and is how a swipe used to erase a save.
 export function markRead(articleId: string, userId: string = DEFAULT_USER): void {
   run(
-    `INSERT OR REPLACE INTO net_read_state (user_id, article_id, state, read_at, updated_at, created_at)
-     VALUES (?, ?, 'read', datetime('now'), datetime('now'),
-     COALESCE((SELECT created_at FROM net_read_state WHERE user_id = ? AND article_id = ?), datetime('now')))`,
-    [userId, articleId, userId, articleId]
-  );
-}
-
-export function markSaved(articleId: string, userId: string = DEFAULT_USER): void {
-  run(
-    `INSERT OR REPLACE INTO net_read_state (user_id, article_id, state, read_at, updated_at, created_at)
-     VALUES (?, ?, 'saved', NULL, datetime('now'),
-     COALESCE((SELECT created_at FROM net_read_state WHERE user_id = ? AND article_id = ?), datetime('now')))`,
-    [userId, articleId, userId, articleId]
+    `INSERT INTO net_read_state (user_id, article_id, state, read_at, created_at, updated_at)
+     VALUES (?, ?, 'read', datetime('now'), datetime('now'), datetime('now'))
+     ON CONFLICT(user_id, article_id) DO UPDATE SET
+       state = 'read', read_at = datetime('now'), updated_at = datetime('now')`,
+    [userId, articleId]
   );
 }
 
 export function markUnread(articleId: string, userId: string = DEFAULT_USER): void {
   run(
-    `INSERT OR REPLACE INTO net_read_state (user_id, article_id, state, read_at, updated_at, created_at)
-     VALUES (?, ?, 'unread', NULL, datetime('now'),
-     COALESCE((SELECT created_at FROM net_read_state WHERE user_id = ? AND article_id = ?), datetime('now')))`,
-    [userId, articleId, userId, articleId]
+    `INSERT INTO net_read_state (user_id, article_id, state, read_at, created_at, updated_at)
+     VALUES (?, ?, 'unread', NULL, datetime('now'), datetime('now'))
+     ON CONFLICT(user_id, article_id) DO UPDATE SET
+       state = 'unread', read_at = NULL, updated_at = datetime('now')`,
+    [userId, articleId]
+  );
+}
+
+export function markSaved(articleId: string, userId: string = DEFAULT_USER): void {
+  run(
+    `INSERT INTO net_read_state (user_id, article_id, saved, created_at, updated_at)
+     VALUES (?, ?, 1, datetime('now'), datetime('now'))
+     ON CONFLICT(user_id, article_id) DO UPDATE SET
+       saved = 1, updated_at = datetime('now')`,
+    [userId, articleId]
+  );
+}
+
+export function markUnsaved(articleId: string, userId: string = DEFAULT_USER): void {
+  run(
+    `UPDATE net_read_state SET saved = 0, updated_at = datetime('now')
+     WHERE user_id = ? AND article_id = ?`,
+    [userId, articleId]
   );
 }
 
@@ -611,7 +675,7 @@ function articleFilter(query: DashboardQuery): { where: string[]; params: any[] 
     // Same rule as the UI's unread view: saved items stay in the feed until read
     where.push("COALESCE(rs.state, 'unread') <> 'read'");
   } else if (state === 'saved') {
-    where.push("rs.state = 'saved'");
+    where.push('rs.saved = 1');
   }
   if (query.sourceId) {
     where.push('a.source_id = ?');
@@ -652,7 +716,7 @@ function articleFilter(query: DashboardQuery): { where: string[]; params: any[] 
  */
 export function getDashboardArticles(
   query: DashboardQuery = {}
-): Array<NetArticle & { state: string; read_at: string | null; source_label: string }> {
+): Array<NetArticle & { state: string; saved: number; read_at: string | null; source_label: string }> {
   const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
   const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
   const userId = query.userId ?? DEFAULT_USER;
@@ -660,10 +724,11 @@ export function getDashboardArticles(
   const { where, params: filterParams } = articleFilter(query);
   const params: any[] = [userId, ...filterParams, limit, offset];
 
-  return execAndReturn<NetArticle & { state: string; read_at: string | null; source_label: string }>(
+  return execAndReturn<NetArticle & { state: string; saved: number; read_at: string | null; source_label: string }>(
     `SELECT a.id, a.source_id, a.title, a.url, a.snippet, a.author, a.image_url, a.published_at,
             a.fetched_at, a.content_hash, a.fingerprint, a.interest_score, a.matched_interests,
             COALESCE(rs.state, 'unread') AS state,
+            COALESCE(rs.saved, 0) AS saved,
             rs.read_at AS read_at,
             s.label AS source_label
        FROM net_articles a
@@ -732,7 +797,7 @@ export function getArticleStats(userId: string = DEFAULT_USER): { total: number;
     `SELECT COUNT(*) as c FROM net_read_state rs
      JOIN net_articles a ON a.id = rs.article_id
      JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1
-     WHERE rs.state = 'saved' AND rs.user_id = ?`,
+     WHERE rs.saved = 1 AND rs.user_id = ?`,
     [userId]
   );
   return {
@@ -755,7 +820,7 @@ export function getSourceList(
     state === 'unread'
       ? "COUNT(CASE WHEN COALESCE(rs.state, 'unread') <> 'read' THEN 1 END)"
       : state === 'saved'
-        ? "COUNT(CASE WHEN rs.state = 'saved' THEN 1 END)"
+        ? "COUNT(CASE WHEN rs.saved = 1 THEN 1 END)"
         : 'COUNT(a.id)';
 
   // A pinned view counts only what it can show: with a watermark, the newest
