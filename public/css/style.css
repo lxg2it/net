@@ -201,6 +201,8 @@ header h1 {
   gap: 4px;
   user-select: none;
   -webkit-user-select: none;
+  /* A long press copies the link; the iOS callout menu would interrupt it */
+  -webkit-touch-callout: none;
   position: relative;
   overflow: hidden;
   /* Horizontal drags belong to the swipe handler, vertical ones still scroll */
@@ -555,6 +557,32 @@ header h1 {
   cursor: pointer;
   white-space: nowrap;
 }
+/* Copy-link confirmation: a brief flash, not an offer with an action in it */
+.flash-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%) translateY(8px);
+  padding: 8px 14px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  color: var(--text);
+  font-size: calc(13px * var(--font-mult));
+  z-index: 61;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.flash-toast.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* On touch screens the long press is the copy affordance, so the button that
+   does the same job on a desktop is not repeated there. */
+@media (hover: none) and (pointer: coarse) {
+  .article-actions button.copy-btn { display: none; }
+}
+
 .undo-btn:hover { background: var(--accent); }
 .undo-btn:active { transform: scale(0.96); }
 .undo-close {

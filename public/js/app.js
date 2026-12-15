@@ -90,6 +90,61 @@ async function undoLastRead() {
   renderArticles();
 }
 
+// --- Copy link ---
+// A long press on a card (touch) or the Copy link button (desktop) puts the
+// article's URL on the clipboard. navigator.clipboard needs a secure context
+// (the site is https) and is tried first; the selection fallback covers the
+// rest. The confirmation is a flash toast, not an undo offer: there is
+// nothing to take back.
+let flashTimer = null;
+
+function showFlash(message) {
+  const toast = document.getElementById('flashToast');
+  if (!toast) return;
+  toast.textContent = message;
+  toast.style.display = 'block';
+  // Next frame, so the opacity transition has a starting state to run from
+  requestAnimationFrame(() => toast.classList.add('visible'));
+  clearTimeout(flashTimer);
+  flashTimer = setTimeout(() => {
+    toast.classList.remove('visible');
+    toast.style.display = 'none';
+  }, 1800);
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (err) {
+    // fall through to the selection-based copy
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.setAttribute('readonly', '');
+  area.style.position = 'fixed';
+  area.style.top = '-1000px';
+  document.body.appendChild(area);
+  area.select();
+  area.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch (err) {
+    ok = false;
+  }
+  area.remove();
+  return ok;
+}
+
+async function copyArticleLink(url) {
+  if (!url) return;
+  const ok = await copyText(url);
+  showFlash(ok ? 'Link copied' : 'Could not copy the link');
+}
+
 // Mark one article read, remembering how to put it back
 async function markArticleRead(art) {
   if (!art || art.state === 'read') return;
@@ -494,6 +549,11 @@ function renderArticles() {
       if (e.target.tagName === 'BUTTON' || e.target.tagName === 'LABEL') return;
       // A swipe ends in a tap event too; it is a dismissal, not an open
       if (card.dataset.swiped) return;
+      // So does a long press, which copied the link instead of opening it
+      if (card.dataset.longPressed) {
+        delete card.dataset.longPressed;
+        return;
+      }
       window.open(card.dataset.url, '_blank');
       const art = articles.find(a => a.id === id);
       if (art && art.state !== 'read') {
@@ -532,6 +592,12 @@ function renderArticles() {
         setArticleState(art, 'saved');
       }
       renderArticles();
+    });
+
+    // Copy link button (desktop; hidden on touch, where long press does it)
+    card.querySelector('.copy-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      copyArticleLink(card.dataset.url);
     });
 
     // Swipe to dismiss (mark as read on swipe-left)
@@ -593,6 +659,7 @@ function renderArticle(a) {
       <div class="article-actions">
         <button class="read-btn">${readLabel}</button>
         <button class="save-btn">${isSaved ? '★ Saved' : '☆ Save'}</button>
+        <button class="copy-btn" title="Copy article link">Copy link</button>
       </div>
     </div>
   `;
@@ -605,6 +672,9 @@ function renderArticle(a) {
 const SWIPE_DISTANCE = 36;   // px of travel that always commits
 const FLICK_DISTANCE = 12;   // px a flick must still travel ...
 const FLICK_VELOCITY = 0.25; // ... at this speed in px per ms (250 px/s)
+// A long press (finger down, still) copies the article's link instead.
+const LONG_PRESS_MS = 500;
+const LONG_PRESS_SLOP = 10;  // px the finger may drift and still count as a press
 
 function setupSwipe(card, articleId) {
   let startX = 0;
@@ -612,6 +682,15 @@ function setupSwipe(card, articleId) {
   let startTime = 0;
   let axis = null;   // 'x' once the gesture is clearly horizontal, 'y' if vertical
   let swiping = false;
+  let pressTimer = null;
+  let pressFired = false;
+
+  function clearPressTimer() {
+    if (pressTimer) {
+      clearTimeout(pressTimer);
+      pressTimer = null;
+    }
+  }
 
   card.addEventListener('touchstart', (e) => {
     startX = e.touches[0].clientX;
@@ -619,13 +698,30 @@ function setupSwipe(card, articleId) {
     startTime = Date.now();
     axis = null;
     swiping = true;
+    pressFired = false;
+    // A press flag that no click consumed must not swallow the next tap
+    delete card.dataset.longPressed;
     card.style.transition = 'none';
+    clearPressTimer();
+    pressTimer = setTimeout(() => {
+      pressTimer = null;
+      pressFired = true;
+      // A press is not a swipe: stop the drag path and undo any drift it drew
+      swiping = false;
+      card.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
+      card.style.transform = '';
+      card.style.opacity = '';
+      if (navigator.vibrate) navigator.vibrate(15);
+      copyArticleLink(card.dataset.url);
+    }, LONG_PRESS_MS);
   }, { passive: true });
 
   card.addEventListener('touchmove', (e) => {
-    if (!swiping) return;
     const dx = e.touches[0].clientX - startX;
     const dy = e.touches[0].clientY - startY;
+    // Moving the finger is a gesture, not a press
+    if (pressTimer && Math.hypot(dx, dy) > LONG_PRESS_SLOP) clearPressTimer();
+    if (!swiping) return;
     // Decide the gesture's axis once: a scroll drags nothing, and a horizontal
     // swipe is not abandoned because of a little vertical drift.
     if (axis === null) {
@@ -638,6 +734,7 @@ function setupSwipe(card, articleId) {
   }, { passive: true });
 
   card.addEventListener('touchcancel', () => {
+    clearPressTimer();
     swiping = false;
     card.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
     card.style.transform = '';
@@ -645,6 +742,15 @@ function setupSwipe(card, articleId) {
   });
 
   card.addEventListener('touchend', async (e) => {
+    clearPressTimer();
+    if (pressFired) {
+      // The tap that ends the press would otherwise open the article
+      pressFired = false;
+      card.dataset.longPressed = '1';
+      // If no click follows, the flag must not swallow a later one
+      setTimeout(() => { delete card.dataset.longPressed; }, 700);
+      return;
+    }
     if (!swiping) return;
     swiping = false;
     const dx = e.changedTouches[0].clientX - startX;
