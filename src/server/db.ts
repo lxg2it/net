@@ -247,6 +247,14 @@ function runMigrations(): void {
     if (arxivUpdated > 0) migrated = true;
   }
 
+  // Migration 5: article lead images
+  try {
+    d.run('SELECT image_url FROM net_articles LIMIT 1');
+  } catch {
+    d.run('ALTER TABLE net_articles ADD COLUMN image_url TEXT');
+    migrated = true;
+  }
+
   if (migrated) saveDb();
 }
 
@@ -437,7 +445,7 @@ export function purgeOldArticles(
 }
 
 export function insertArticle(
-  article: Omit<NetArticle, 'id' | 'fetched_at'>
+  article: Omit<NetArticle, 'id' | 'fetched_at' | 'image_url'> & { image_url?: string | null }
 ): NetArticle {
   const id = generateId();
   const now = new Date().toISOString();
@@ -446,8 +454,8 @@ export function insertArticle(
     : null;
 
   run(
-    `INSERT INTO net_articles (id, source_id, title, url, snippet, author, published_at, fetched_at, content_hash, fingerprint, interest_score, matched_interests)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO net_articles (id, source_id, title, url, snippet, author, image_url, published_at, fetched_at, content_hash, fingerprint, interest_score, matched_interests)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       article.source_id,
@@ -455,6 +463,7 @@ export function insertArticle(
       article.url,
       article.snippet || null,
       article.author || null,
+      article.image_url || null,
       article.published_at || null,
       now,
       article.content_hash,
@@ -471,6 +480,7 @@ export function insertArticle(
     url: article.url,
     snippet: article.snippet || null,
     author: article.author || null,
+    image_url: article.image_url || null,
     published_at: article.published_at || null,
     fetched_at: now,
     content_hash: article.content_hash,
@@ -478,6 +488,19 @@ export function insertArticle(
     interest_score: article.interest_score,
     matched_interests: article.matched_interests || null,
   };
+}
+
+/**
+ * Give an already-stored article its lead image. Called when a fetcher sees a
+ * duplicate: the item was stored before images were captured, and the feed is
+ * still the authority for it. A row that already has an image is left alone —
+ * the first one captured wins.
+ */
+export function fillMissingImage(contentHash: string, imageUrl: string): void {
+  run('UPDATE net_articles SET image_url = ? WHERE content_hash = ? AND image_url IS NULL', [
+    imageUrl,
+    contentHash,
+  ]);
 }
 
 export function logDedup(articleId: string, duplicateOf: string, reason: string): void {
@@ -603,7 +626,7 @@ export function getDashboardArticles(
 
   return execAndReturn<NetArticle & { state: string; read_at: string | null; source_label: string }>(
     `WITH ranked AS (
-       SELECT a.id, a.source_id, a.title, a.url, a.snippet, a.author, a.published_at,
+       SELECT a.id, a.source_id, a.title, a.url, a.snippet, a.author, a.image_url, a.published_at,
               a.fetched_at, a.content_hash, a.fingerprint, a.interest_score, a.matched_interests,
               COALESCE(rs.state, 'unread') AS state,
               rs.read_at AS read_at,

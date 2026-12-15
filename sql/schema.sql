@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS net_articles (
     url TEXT NOT NULL,
     snippet TEXT,
     author TEXT,
+    image_url TEXT,             -- lead image URL, loaded by the browser from the publisher
     published_at TIMESTAMP,
     fetched_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     content_hash TEXT NOT NULL,  -- SHA256 of URL for dedup

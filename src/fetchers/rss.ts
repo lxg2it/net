@@ -7,13 +7,26 @@ import {
   articleExistsByFingerprint,
   insertArticle,
   ensureReadState,
+  fillMissingImage,
   logDedup,
 } from '../server/db';
+import { imageFromRssItem } from './images';
 
 const parser = new RssParser({
   timeout: 15000,
   headers: {
     'User-Agent': 'Net/0.1 (Doom Scroll Antidote; +https://net.lxg2it.com)',
+  },
+  // rss-parser drops the media:* namespace unless asked for it, and the image
+  // is carried there for most feeds. keepArray leaves the raw xml2js nodes
+  // (with their $ attributes) intact for the image extractor to walk.
+  customFields: {
+    item: [
+      ['media:content', 'mediaContent', { keepArray: true }],
+      ['media:thumbnail', 'mediaThumbnail', { keepArray: true }],
+      ['media:group', 'mediaGroup', { keepArray: true }],
+      ['itunes:image', 'itunesImage', { keepArray: true }],
+    ],
   },
 });
 
@@ -55,6 +68,7 @@ interface RawArticle {
   snippet: string | null;
   author: string | null;
   published_at: string | null;
+  image_url: string | null;
 }
 
 export async function fetchRssSource(
@@ -78,6 +92,7 @@ export async function fetchRssSource(
       snippet: cleanSnippet(item.contentSnippet || item.content || null),
       author: toAuthor(item),
       published_at: toIsoDate(item),
+      image_url: imageFromRssItem(item, item.link || null),
     }));
 
     let newCount = 0;
@@ -91,6 +106,9 @@ export async function fetchRssSource(
 
       // Check for duplicates
       if (articleExistsByHash(contentHash)) {
+        // An article stored before images were captured gets one here, while
+        // the feed still carries the item (no-op once it has one).
+        if (article.image_url) fillMissingImage(contentHash, article.image_url);
         dupCount++;
         continue;
       }
@@ -114,6 +132,7 @@ export async function fetchRssSource(
         fingerprint,
         interest_score: score,
         matched_interests: matched,
+        image_url: article.image_url,
       });
 
       ensureReadState(inserted.id);

@@ -7,7 +7,10 @@ import {
   articleExistsByFingerprint,
   insertArticle,
   ensureReadState,
+  fillMissingImage,
 } from '../server/db';
+import { imageFromRedditPost } from './images';
+import type { RedditImagePost } from './images';
 
 /**
  * Reddit fetcher over the OAuth API (client_credentials grant).
@@ -73,7 +76,7 @@ async function getAccessToken(forceRefresh: boolean = false): Promise<string> {
   return cachedToken.token;
 }
 
-interface RedditPost {
+interface RedditPost extends RedditImagePost {
   title?: string;
   permalink?: string;
   selftext?: string;
@@ -144,7 +147,11 @@ export async function fetchRedditSource(
       foundCount++;
 
       const contentHash = hashUrl(link);
+      const imageUrl = imageFromRedditPost(post);
       if (articleExistsByHash(contentHash)) {
+        // Posts stored before images were captured get one here, while they
+        // still sit in the listing (no-op once it has one).
+        if (imageUrl) fillMissingImage(contentHash, imageUrl);
         dupCount++;
         continue;
       }
@@ -170,6 +177,7 @@ export async function fetchRedditSource(
         fingerprint,
         interest_score: score,
         matched_interests: matched,
+        image_url: imageUrl,
       });
 
       ensureReadState(inserted.id);

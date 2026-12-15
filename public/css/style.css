@@ -256,6 +256,35 @@ header h1 {
   margin-left: auto;
 }
 
+/* Body row: text on the left, lead image on the right */
+.article-body {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+.article-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Lead image. Fixed box + object-fit so a tall or wide source can't change
+   the card height; the alt text is empty because the title already says what
+   the article is. */
+.article-thumb {
+  flex: 0 0 auto;
+  width: 76px;
+  height: 76px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--bg-hover);
+  /* The whole card is the click target; a drag that starts on the picture
+     should swipe the card rather than lift the image. */
+  pointer-events: none;
+}
+
 /* Article title */
 .article-title {
   font-size: calc(15px * var(--font-mult));
@@ -338,6 +367,7 @@ header h1 {
   header { gap: 8px; }
   .article-card { padding: 10px 12px; }
   .article-title { font-size: calc(14px * var(--font-mult)); }
+  .article-thumb { width: 64px; height: 64px; }
   .filters { flex-wrap: wrap; }
   .source-select { margin-left: 0; width: 100%; }
   .toolbar { flex-wrap: wrap; gap: 8px; }

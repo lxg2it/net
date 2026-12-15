@@ -565,6 +565,14 @@ function renderArticle(a) {
   // Clear button labels
   const readLabel = isRead ? '↩ Mark unread' : '✓ Mark read';
 
+  // The lead image, when the source supplied one. Loading it is the browser's
+  // job and the publisher's bandwidth — only the URL is ours to carry, so it
+  // is checked for shape here and a failed load just leaves the card as it
+  // was before images existed.
+  const thumbImg = /^https?:\/\//.test(a.image_url || '')
+    ? `<img class="article-thumb" src="${attr(a.image_url)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="this.remove()">`
+    : '';
+
   return `
     <div class="${cardClass}" data-id="${a.id}" data-url="${a.url}" data-state="${a.state}">
       <div class="article-meta">
@@ -575,8 +583,13 @@ function renderArticle(a) {
         </span>
         <span class="article-time">${timeAgo}</span>
       </div>
-      <div class="article-title">${h(a.title)}</div>
-      ${a.snippet ? `<div class="article-snippet">${h(a.snippet)}</div>` : ''}
+      <div class="article-body">
+        <div class="article-text">
+          <div class="article-title">${h(a.title)}</div>
+          ${a.snippet ? `<div class="article-snippet">${h(a.snippet)}</div>` : ''}
+        </div>
+        ${thumbImg}
+      </div>
       <div class="article-actions">
         <button class="read-btn">${readLabel}</button>
         <button class="save-btn">${isSaved ? '★ Saved' : '☆ Save'}</button>
@@ -662,6 +675,13 @@ function setupSwipe(card, articleId) {
 }
 
 // --- Helpers ---
+// Escape for use inside a double-quoted HTML attribute. h() leaves quotes
+// alone (they are harmless in text nodes), so a URL carrying one would break
+// out of src="...".
+function attr(s) {
+  return h(s).replace(/"/g, '&quot;');
+}
+
 function h(s) {
   if (!s) return '';
   const div = document.createElement('div');

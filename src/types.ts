@@ -18,6 +18,7 @@ export interface NetArticle {
   url: string;
   snippet: string | null;
   author: string | null;
+  image_url: string | null;
   published_at: string | null;
   fetched_at: string;
   content_hash: string;
