@@ -290,6 +290,9 @@ function setArticleState(art, newState) {
   art.state = newState;
   if (newState === 'read') art.read_at = new Date().toISOString();
   else if (newState === 'unread') art.read_at = null;
+  // The undo offer names one article and one state; if that article is moved
+  // again by another route (unmarked, unsaved), the offer is stale.
+  if (lastRead && lastRead.id === art.id && newState !== 'read') hideUndoToast();
 }
 
 function populateSourceFilter(sources) {
@@ -427,12 +430,13 @@ function renderArticles() {
       }
     });
 
-    // Read button: bidirectional toggle
+    // Read button: a toggle on read vs not-read. A saved article is not read,
+    // so the button there marks it read, exactly as its label says.
     card.querySelector('.read-btn')?.addEventListener('click', async (e) => {
       e.stopPropagation();
       const art = articles.find(a => a.id === id);
       if (!art) return;
-      if (art.state === 'read' || art.state === 'saved') {
+      if (art.state === 'read') {
         await markUnread([id]);
         setArticleState(art, 'unread');
       } else {
@@ -484,14 +488,7 @@ function renderArticle(a) {
   ].filter(Boolean).join(' ');
 
   // Clear button labels
-  let readLabel;
-  if (isSaved) {
-    readLabel = '✓ Mark read';
-  } else if (isRead) {
-    readLabel = '↩ Mark unread';
-  } else {
-    readLabel = '✓ Mark read';
-  }
+  const readLabel = isRead ? '↩ Mark unread' : '✓ Mark read';
 
   return `
     <div class="${cardClass}" data-id="${a.id}" data-url="${a.url}" data-state="${a.state}">
