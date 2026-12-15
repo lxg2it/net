@@ -203,6 +203,8 @@ header h1 {
   -webkit-user-select: none;
   position: relative;
   overflow: hidden;
+  /* Horizontal drags belong to the swipe handler, vertical ones still scroll */
+  touch-action: pan-y;
 }
 
 .article-card:hover { background: var(--bg-hover); }
@@ -314,7 +316,7 @@ header h1 {
 /* Swipe hint for mobile */
 @media (hover: none) and (pointer: coarse) {
   .article-card::after {
-    content: '← swipe to dismiss';
+    content: '← swipe to dismiss →';
     position: absolute;
     right: 8px;
     top: 50%;
@@ -482,3 +484,56 @@ header h1 {
 .btn-delete:hover { background: #dc2626; color: #fff; }
 .hint { font-size: 13px; opacity: 0.6; }
 .error { font-size: 13px; color: #dc2626; }
+
+/* --- Undo toast --- */
+.undo-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%) translateY(8px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: calc(100vw - 24px);
+  padding: 8px 10px 8px 14px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  font-size: calc(13px * var(--font-mult));
+  z-index: 60;
+  opacity: 0;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.undo-toast.visible { opacity: 1; transform: translateX(-50%) translateY(0); }
+.undo-text { color: var(--text-dim); white-space: nowrap; }
+.undo-title {
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40vw;
+}
+.undo-btn {
+  background: var(--accent-dim);
+  border: 1px solid var(--accent);
+  color: var(--text-bright);
+  padding: 4px 12px;
+  border-radius: 6px;
+  font-size: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.undo-btn:hover { background: var(--accent); }
+.undo-btn:active { transform: scale(0.96); }
+.undo-close {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+.undo-close:hover { color: var(--text); background: var(--bg-card); }

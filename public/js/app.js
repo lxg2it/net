@@ -17,9 +17,69 @@ document.addEventListener('DOMContentLoaded', () => {
   setupFilters();
   setupToolbar();
   setupRefresh();
+  setupUndo();
   setupAdmin();
   loadDashboard();
 });
+
+// --- Undo ---
+// The last article marked read, and the state it had before, so Undo puts it
+// back as it was: an article that was saved returns to saved, not unread.
+let lastRead = null;
+let undoToastTimer = null;
+const UNDO_TOAST_MS = 10000;
+
+function setupUndo() {
+  document.getElementById('btnUndo').addEventListener('click', undoLastRead);
+  document.getElementById('btnUndoClose').addEventListener('click', hideUndoToast);
+}
+
+function recordUndo(art) {
+  lastRead = { id: art.id, prevState: art.state === 'saved' ? 'saved' : 'unread' };
+  showUndoToast(art.title);
+}
+
+function showUndoToast(title) {
+  document.getElementById('undoTitle').textContent = title || '';
+  const toast = document.getElementById('undoToast');
+  toast.style.display = 'flex';
+  // Next frame, so the opacity transition has a starting state to run from
+  requestAnimationFrame(() => toast.classList.add('visible'));
+  clearTimeout(undoToastTimer);
+  undoToastTimer = setTimeout(hideUndoToast, UNDO_TOAST_MS);
+}
+
+function hideUndoToast() {
+  clearTimeout(undoToastTimer);
+  undoToastTimer = null;
+  lastRead = null;
+  const toast = document.getElementById('undoToast');
+  toast.classList.remove('visible');
+  toast.style.display = 'none';
+}
+
+async function undoLastRead() {
+  const item = lastRead;
+  if (!item) return;
+  hideUndoToast();
+  const art = articles.find(a => a.id === item.id);
+  if (item.prevState === 'saved') {
+    await saveArticle([item.id]);
+    if (art) setArticleState(art, 'saved');
+  } else {
+    await markUnread([item.id]);
+    if (art) setArticleState(art, 'unread');
+  }
+  renderArticles();
+}
+
+// Mark one article read, remembering how to put it back
+async function markArticleRead(art) {
+  if (!art || art.state === 'read') return;
+  recordUndo(art);
+  await markRead([art.id]);
+  setArticleState(art, 'read');
+}
 
 // --- Admin: user management ---
 function setupAdmin() {
@@ -161,6 +221,9 @@ async function loadDashboard() {
     articles = data.articles;
     stats = { unread: data.total_unread, saved: data.total_saved };
     populateSourceFilter(data.sources);
+    // A fresh view has no undo to offer: the article it would restore may no
+    // longer be in `articles`.
+    hideUndoToast();
     renderArticles();
   } catch (err) {
     console.error('Failed to load dashboard:', err);
@@ -350,16 +413,16 @@ function renderArticles() {
   // Attach event listeners
   container.querySelectorAll('.article-card').forEach(card => {
     const id = card.dataset.id;
-    const state = card.dataset.state;
 
     // Card click: open + mark as read
     card.addEventListener('click', async (e) => {
       if (e.target.tagName === 'BUTTON' || e.target.tagName === 'LABEL') return;
+      // A swipe ends in a tap event too; it is a dismissal, not an open
+      if (card.dataset.swiped) return;
       window.open(card.dataset.url, '_blank');
-      if (state !== 'read') {
-        await markRead([id]);
-        const art = articles.find(a => a.id === id);
-        if (art) setArticleState(art, 'read');
+      const art = articles.find(a => a.id === id);
+      if (art && art.state !== 'read') {
+        await markArticleRead(art);
         renderArticles();
       }
     });
@@ -373,8 +436,7 @@ function renderArticles() {
         await markUnread([id]);
         setArticleState(art, 'unread');
       } else {
-        await markRead([id]);
-        setArticleState(art, 'read');
+        await markArticleRead(art);
       }
       renderArticles();
     });
@@ -385,8 +447,7 @@ function renderArticles() {
       const art = articles.find(a => a.id === id);
       if (!art) return;
       if (art.state === 'saved') {
-        await markRead([id]);
-        setArticleState(art, 'read');
+        await markArticleRead(art);
       } else {
         await saveArticle([id]);
         setArticleState(art, 'saved');
@@ -453,14 +514,25 @@ function renderArticle(a) {
 }
 
 // --- Swipe-to-dismiss ---
+// A swipe in EITHER direction marks the article read. Distance alone made it
+// feel dead under a flick — a flick is fast, not long — so a quick short
+// gesture commits too, on velocity.
+const SWIPE_DISTANCE = 36;   // px of travel that always commits
+const FLICK_DISTANCE = 12;   // px a flick must still travel ...
+const FLICK_VELOCITY = 0.25; // ... at this speed in px per ms (250 px/s)
+
 function setupSwipe(card, articleId) {
   let startX = 0;
   let startY = 0;
+  let startTime = 0;
+  let axis = null;   // 'x' once the gesture is clearly horizontal, 'y' if vertical
   let swiping = false;
 
   card.addEventListener('touchstart', (e) => {
     startX = e.touches[0].clientX;
     startY = e.touches[0].clientY;
+    startTime = Date.now();
+    axis = null;
     swiping = true;
     card.style.transition = 'none';
   }, { passive: true });
@@ -469,32 +541,51 @@ function setupSwipe(card, articleId) {
     if (!swiping) return;
     const dx = e.touches[0].clientX - startX;
     const dy = e.touches[0].clientY - startY;
-    // Only intercept horizontal swipes
-    if (Math.abs(dx) > Math.abs(dy) && dx < 0) {
-      card.style.transform = `translateX(${dx}px)`;
-      card.style.opacity = Math.max(0, 1 + dx / 200);
+    // Decide the gesture's axis once: a scroll drags nothing, and a horizontal
+    // swipe is not abandoned because of a little vertical drift.
+    if (axis === null) {
+      if (Math.abs(dx) > 6 && Math.abs(dx) > Math.abs(dy)) axis = 'x';
+      else if (Math.abs(dy) > 6 && Math.abs(dy) > Math.abs(dx)) axis = 'y';
     }
+    if (axis !== 'x') return;
+    card.style.transform = `translateX(${dx}px)`;
+    card.style.opacity = String(Math.max(0, 1 - Math.abs(dx) / 200));
   }, { passive: true });
+
+  card.addEventListener('touchcancel', () => {
+    swiping = false;
+    card.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
+    card.style.transform = '';
+    card.style.opacity = '';
+  });
 
   card.addEventListener('touchend', async (e) => {
     if (!swiping) return;
     swiping = false;
-    card.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
     const dx = e.changedTouches[0].clientX - startX;
-    if (dx < -80) {
-      // Swiped left — dismiss (mark as read)
-      card.style.transform = 'translateX(-100%)';
-      card.style.opacity = '0';
-      const art = articles.find(a => a.id === articleId);
-      if (art && art.state !== 'read') {
-        await markRead([articleId]);
-        setArticleState(art, 'read');
-      }
-      setTimeout(() => renderArticles(), 250);
-    } else {
+    const speed = Math.abs(dx) / Math.max(1, Date.now() - startTime);
+    const commit = axis === 'x' && (
+      Math.abs(dx) >= SWIPE_DISTANCE ||
+      (Math.abs(dx) >= FLICK_DISTANCE && speed >= FLICK_VELOCITY)
+    );
+
+    card.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
+    if (!commit) {
       card.style.transform = '';
       card.style.opacity = '';
+      return;
     }
+
+    // Out the way it was thrown. A swipe also ends in a click; the flag keeps
+    // that click from opening the article.
+    card.dataset.swiped = '1';
+    card.style.transform = `translateX(${dx < 0 ? '-' : ''}100%)`;
+    card.style.opacity = '0';
+    const art = articles.find(a => a.id === articleId);
+    if (art && art.state !== 'read') {
+      await markArticleRead(art);
+    }
+    setTimeout(() => renderArticles(), 250);
   });
 }
 
