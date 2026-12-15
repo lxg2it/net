@@ -1,6 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
 import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken } from './db';
 import type { DashboardState } from './db';
 import { runFetchAll } from '../fetchers/orchestrator';
@@ -74,8 +76,28 @@ function parseCookies(header: string): Record<string, string> {
 
 app.use(authMiddleware);
 
-// Serve static files from public/
-app.use(express.static(path.join(__dirname, '..', '..', 'public')));
+// Serve static files from public/ (index.html is handled below, where its
+// asset URLs get their cache-busting stamp)
+const PUBLIC_DIR = path.join(__dirname, '..', '..', 'public');
+app.use(express.static(PUBLIC_DIR, { index: false }));
+
+// Cache-busting stamp for the two assets, from their content. The build used
+// to rewrite public/index.html instead, which left a tracked file dirty on the
+// server after every deploy and made the next `git pull` refuse to merge.
+function assetStamp(): string {
+  const h = crypto.createHash('sha1');
+  for (const rel of ['js/app.js', 'css/style.css']) {
+    h.update(fs.readFileSync(path.join(PUBLIC_DIR, rel)));
+  }
+  return h.digest('hex').slice(0, 7);
+}
+
+function sendIndex(res: express.Response): void {
+  const html = fs
+    .readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8')
+    .replace(/(\/(?:css\/style\.css|js\/app\.js)\?v=)[^"]*/g, `$1${assetStamp()}`);
+  res.type('html').send(html);
+}
 
 // --- API Routes ---
 
@@ -261,7 +283,7 @@ app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) {
     return res.status(404).json({ error: 'Not found' });
   }
-  res.sendFile(path.join(__dirname, '..', '..', 'public', 'index.html'));
+  sendIndex(res);
 });
 
 // Auto-fetch scheduler — runs periodically to keep articles fresh

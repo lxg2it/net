@@ -4,7 +4,7 @@
   "description": "The Doom Scroll Antidote — scan the internet for what you care about, know what you've read",
   "private": true,
   "scripts": {
-    "build": "tsc && node scripts/stamp-assets.js",
+    "build": "tsc",
     "start": "node dist/server/index.js",
     "dev": "ts-node src/server/index.ts",
     "fetch": "ts-node src/server/fetch.ts"
