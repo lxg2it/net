@@ -816,11 +816,18 @@ export function getSourceList(
   // The state filter belongs inside the COUNT, not in WHERE: a WHERE clause on
   // the read-state join drops every source that has nothing in this view,
   // which is how the saved view ended up offering no sources at all.
+  //
+  // Every branch tests a.id as well as the read state. The article join is a
+  // LEFT JOIN, so a source with no articles still contributes one row with
+  // every a.* and rs.* column NULL — and COALESCE(rs.state, 'unread') turns
+  // that NULL into 'unread', which is not 'read'. Without a.id IS NOT NULL the
+  // unread count therefore reads 1 for a source that has nothing at all,
+  // offering a source that opens on an empty list.
   const counted =
     state === 'unread'
-      ? "COUNT(CASE WHEN COALESCE(rs.state, 'unread') <> 'read' THEN 1 END)"
+      ? "COUNT(CASE WHEN a.id IS NOT NULL AND COALESCE(rs.state, 'unread') <> 'read' THEN 1 END)"
       : state === 'saved'
-        ? "COUNT(CASE WHEN rs.saved = 1 THEN 1 END)"
+        ? "COUNT(CASE WHEN a.id IS NOT NULL AND rs.saved = 1 THEN 1 END)"
         : 'COUNT(a.id)';
 
   // A pinned view counts only what it can show: with a watermark, the newest
