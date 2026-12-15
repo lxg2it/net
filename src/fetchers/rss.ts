@@ -11,6 +11,7 @@ import {
   logDedup,
 } from '../server/db';
 import { imageFromRssItem } from './images';
+import { fetchFeedXml } from './feed-fetch';
 
 const parser = new RssParser({
   timeout: 15000,
@@ -79,7 +80,11 @@ export async function fetchRssSource(
   const limit = (source.config.limit as number) || 30;
 
   try {
-    const feed = await parser.parseURL(url);
+    // Fetched here rather than by parser.parseURL so that cookies set in a
+    // redirect chain are carried back to the feed (nature.com). The parser
+    // only parses the XML.
+    const xml = await fetchFeedXml(url);
+    const feed = await parser.parseString(xml);
 
     if (!feed.items || feed.items.length === 0) {
       return { found: 0, new: 0, duplicate: 0 };
