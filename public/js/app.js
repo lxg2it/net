@@ -445,13 +445,16 @@ function renderArticles() {
       renderArticles();
     });
 
-    // Save button
+    // Save button: save, or unsave back to unread. Unsaving used to mark the
+    // article read, so taking something off the saved list also lost it from
+    // the feed — the star only ever toggles saved-ness.
     card.querySelector('.save-btn')?.addEventListener('click', async (e) => {
       e.stopPropagation();
       const art = articles.find(a => a.id === id);
       if (!art) return;
       if (art.state === 'saved') {
-        await markArticleRead(art);
+        await markUnread([id]);
+        setArticleState(art, 'unread');
       } else {
         await saveArticle([id]);
         setArticleState(art, 'saved');
