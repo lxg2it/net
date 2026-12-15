@@ -11,6 +11,9 @@ services:
       - NODE_ENV=production
       - PORT=3006
       - FETCH_INTERVAL_MINUTES=20
+      # Articles older than this are deleted unless saved; each source keeps
+      # its own newest KEEP_PER_SOURCE regardless. 0 disables.
+      - RETENTION_DAYS=${RETENTION_DAYS:-30}
       # Reddit OAuth app (client_credentials grant). Values live in .env,
       # which is gitignored and not in the repo.
       - REDDIT_CLIENT_ID=${REDDIT_CLIENT_ID:-}

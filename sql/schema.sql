@@ -45,6 +45,18 @@ CREATE INDEX IF NOT EXISTS idx_net_articles_published ON net_articles(published_
 CREATE INDEX IF NOT EXISTS idx_net_articles_interest ON net_articles(interest_score DESC);
 CREATE INDEX IF NOT EXISTS idx_net_articles_source ON net_articles(source_id);
 
+-- Articles we have seen and later purged, kept only as a dedup marker so a
+-- feed that re-serves an old item cannot bring it back as new (or unread).
+-- ~60 bytes a row against ~1 KB for the article it replaces.
+CREATE TABLE IF NOT EXISTS net_article_tombstones (
+    content_hash TEXT PRIMARY KEY,
+    purged_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- The read_state primary key leads with user_id, so lookups by article_id
+-- (cascade, retention) had no index and scanned the table per row.
+CREATE INDEX IF NOT EXISTS idx_net_read_state_article ON net_read_state(article_id);
+
 -- Read state for articles (per-user)
 CREATE TABLE IF NOT EXISTS net_read_state (
     user_id TEXT NOT NULL REFERENCES net_users(id) ON DELETE CASCADE DEFAULT 'default',

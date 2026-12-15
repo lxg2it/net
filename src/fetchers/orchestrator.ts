@@ -10,6 +10,7 @@ import {
   incrementSourceErrorCount,
   beginSaveBatch,
   endSaveBatch,
+  purgeOldArticles,
 } from '../server/db';
 import { InterestClassifier } from '../classifier/classifier';
 import { fetchRssSource } from './rss';
@@ -124,6 +125,15 @@ async function runFetchAllOnce(): Promise<FetchJob> {
     for (let i = 0; i < redditSources.length; i++) {
       if (i > 0) await sleep(REDDIT_GAP_MS + Math.random() * 300);
       results.push(await fetchOneSource(redditSources[i], classifier));
+    }
+
+    // Retention: age out the working set (saved and each source's newest
+    // KEEP_PER_SOURCE survive) in the same batch as the fetch, so it costs one
+    // file write. RETENTION_DAYS=0 disables it.
+    const retentionDays = Number(process.env.RETENTION_DAYS ?? 30);
+    const purge = purgeOldArticles(retentionDays);
+    if (purge.purged > 0) {
+      console.log(`[net] Retention: purged ${purge.purged} articles older than ${purge.retention_days} days`);
     }
   } finally {
     endSaveBatch();

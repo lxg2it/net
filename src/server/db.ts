@@ -129,6 +129,11 @@ function saveDb(): void {
   const buffer = Buffer.from(data);
   fs.writeFileSync(DB_PATH, buffer);
   dbMtime = fs.statSync(DB_PATH).mtimeMs;
+  // sql.js closes and reopens the database inside export(), and the reopen
+  // comes back with default PRAGMAs: foreign_keys reads 0 again afterwards.
+  // Measured 2026-12-16 — it means ON DELETE CASCADE never fired in the live
+  // app, so put the setting back on every save rather than trusting init.
+  db.run('PRAGMA foreign_keys = ON');
 }
 
 
@@ -323,14 +328,112 @@ export function incrementSourceErrorCount(sourceId: string): void {
 
 // --- Articles ---
 
+// "Seen" means stored now OR stored once and purged since: a purged article
+// keeps a tombstone, so a feed still serving it cannot re-add it as new.
 export function articleExistsByHash(contentHash: string): boolean {
-  const row = execOne('SELECT 1 as found FROM net_articles WHERE content_hash = ? LIMIT 1', [contentHash]);
+  const row = execOne(
+    `SELECT 1 as found FROM net_articles WHERE content_hash = ?
+     UNION ALL
+     SELECT 1 FROM net_article_tombstones WHERE content_hash = ?
+     LIMIT 1`,
+    [contentHash, contentHash]
+  );
   return !!row;
 }
 
 export function articleExistsByFingerprint(fingerprint: string): boolean {
   const row = execOne('SELECT 1 as found FROM net_articles WHERE fingerprint = ? LIMIT 1', [fingerprint]);
   return !!row;
+}
+
+// --- Retention ---
+
+/**
+ * The working set is bounded by age, with two exceptions.
+ *
+ * Kept: anything saved; anything fetched within RETENTION_DAYS; and each
+ * source's own newest KEEP_PER_SOURCE articles however old they are, because a
+ * quiet source's newest post can be months old and it is still that source's
+ * current output (Lilian Weng's newest article was 175 days old; The Gradient's
+ * 300). Without that clause a 30-day rule empties every slow feed.
+ *
+ * Gone: everything else, with its content_hash left in net_article_tombstones
+ * so the fetcher's dedup still sees it. Tombstones are the URL hash only (a
+ * fingerprint here cost as much as the articles) and expire after
+ * TOMBSTONE_DAYS: by then nothing that was purged is still in a feed window.
+ */
+export const KEEP_PER_SOURCE = 100;
+export const TOMBSTONE_DAYS = 180;
+
+export interface PurgeResult {
+  purged: number;
+  retention_days: number;
+}
+
+export function purgeOldArticles(
+  retentionDays: number,
+  keepPerSource: number = KEEP_PER_SOURCE
+): PurgeResult {
+  if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+    return { purged: 0, retention_days: retentionDays };
+  }
+  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
+
+  const cte = `
+    WITH ranked AS (
+      SELECT a.id,
+             ROW_NUMBER() OVER (
+               PARTITION BY a.source_id
+               ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id
+             ) AS rn
+      FROM net_articles a
+    ),
+    doomed AS (
+      SELECT a.id, a.content_hash
+      FROM net_articles a
+      JOIN ranked r ON r.id = a.id
+      WHERE julianday(a.fetched_at) < julianday(?)
+        AND r.rn > ?
+        AND a.id NOT IN (SELECT article_id FROM net_read_state WHERE state = 'saved')
+    )`;
+
+  const count = execOne<{ c: number }>(`${cte} SELECT COUNT(*) AS c FROM doomed`, [cutoff, keepPerSource]);
+  const purged = count?.c ?? 0;
+  if (purged === 0) return { purged: 0, retention_days: retentionDays };
+
+  run(
+    `${cte}
+     INSERT OR IGNORE INTO net_article_tombstones (content_hash, purged_at)
+     SELECT content_hash, datetime('now') FROM doomed`,
+    [cutoff, keepPerSource]
+  );
+  // Children first, explicitly: the read state would cascade and the dedup log
+  // (debug rows, no ON DELETE action) would make the delete fail on a foreign
+  // key, and neither should depend on the pragma being on.
+  run(
+    `${cte}
+     DELETE FROM net_read_state WHERE article_id IN (SELECT id FROM doomed)`,
+    [cutoff, keepPerSource]
+  );
+  run(
+    `${cte}
+     DELETE FROM net_dedup_log
+     WHERE article_id IN (SELECT id FROM doomed) OR duplicate_of IN (SELECT id FROM doomed)`,
+    [cutoff, keepPerSource]
+  );
+  run(
+    `${cte}
+     DELETE FROM net_articles WHERE id IN (SELECT id FROM doomed)`,
+    [cutoff, keepPerSource]
+  );
+  run(
+    "DELETE FROM net_article_tombstones WHERE julianday(purged_at) < julianday('now', ?)",
+    [`-${TOMBSTONE_DAYS} days`]
+  );
+  // Deleted rows leave free pages behind, and sql.js rewrites the whole file
+  // on export: without this the first purge made the file BIGGER (41 MB -> 52).
+  run('VACUUM');
+  return { purged, retention_days: retentionDays };
 }
 
 export function insertArticle(
