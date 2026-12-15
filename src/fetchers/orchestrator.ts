@@ -75,7 +75,25 @@ async function fetchOneSource(
   };
 }
 
-export async function runFetchAll(): Promise<FetchJob> {
+let inFlight: Promise<FetchJob> | null = null;
+
+/**
+ * Only one run at a time. A cycle now takes a few minutes (70 sources, Reddit
+ * paced at ~1.1s), which is long enough for the 20-minute timer and a manual
+ * POST /api/fetch to overlap — and two runs would fetch the same sources twice
+ * for nothing. A second caller joins the run already going rather than
+ * starting another.
+ */
+export function runFetchAll(): Promise<FetchJob> {
+  if (!inFlight) {
+    inFlight = runFetchAllOnce().finally(() => {
+      inFlight = null;
+    });
+  }
+  return inFlight;
+}
+
+async function runFetchAllOnce(): Promise<FetchJob> {
   const startedAt = new Date().toISOString();
   const allSources = getEnabledSources();
   const interests = getAllInterests();

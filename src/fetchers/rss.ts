@@ -17,6 +17,21 @@ const parser = new RssParser({
   },
 });
 
+/**
+ * rss-parser's isoDate is not always filled, and its pubDate is whatever the
+ * feed put there — an empty string, or on a few feeds (Google AI Blog) a value
+ * whose toString throws. A bad date must cost this item's date, not the whole
+ * source's fetch, so each candidate is checked before it is used.
+ */
+function toIsoDate(item: RssParser.Item): string | null {
+  for (const candidate of [item.isoDate, item.pubDate]) {
+    if (typeof candidate !== 'string' || candidate.trim() === '') continue;
+    const parsed = Date.parse(candidate);
+    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+  }
+  return null;
+}
+
 interface RawArticle {
   title: string;
   url: string;
@@ -45,7 +60,7 @@ export async function fetchRssSource(
       url: item.link || '',
       snippet: cleanSnippet(item.contentSnippet || item.content || null),
       author: item.creator || item.author || null,
-      published_at: item.isoDate || item.pubDate ? new Date(item.pubDate || '').toISOString() : null,
+      published_at: toIsoDate(item),
     }));
 
     let newCount = 0;
