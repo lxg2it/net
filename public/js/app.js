@@ -6,6 +6,7 @@ let currentFilter = localStorage.getItem('net-filter') || 'unread';
 let currentSource = localStorage.getItem('net-source') || '';
 let fontSize = localStorage.getItem('net-font-size') || 'medium';
 let articles = [];
+let stats = { unread: 0, saved: 0 };
 
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
@@ -112,7 +113,7 @@ async function addUser(e) {
 }
 
 async function rotateToken(id) {
-  if (!confirm('Rotate this user's token? Their old login link will stop working immediately.')) return;
+  if (!confirm("Rotate this user's token? Their old login link will stop working immediately.")) return;
   try {
     const res = await fetch(`${API}/admin/users/${id}/rotate-token`, { method: 'POST' });
     if (!res.ok) {
@@ -151,10 +152,15 @@ function escapeHtml(s) {
 async function loadDashboard() {
   showLoading();
   try {
-    const res = await fetch(`${API}/dashboard?limit=100`);
+    // The state and source filters are applied by the server, so the window
+    // is filled from the whole database rather than from one latest-100 slice.
+    const params = new URLSearchParams({ limit: '100', state: currentFilter });
+    if (currentSource) params.set('source', currentSource);
+    const res = await fetch(`${API}/dashboard?${params}`);
     const data = await res.json();
     articles = data.articles;
-    populateSourceFilter(data.by_source);
+    stats = { unread: data.total_unread, saved: data.total_saved };
+    populateSourceFilter(data.sources);
     renderArticles();
   } catch (err) {
     console.error('Failed to load dashboard:', err);
@@ -200,24 +206,48 @@ async function triggerFetch() {
 }
 
 // --- Stats ---
-function updateStats(data) {
-  document.querySelector('.stat.unread').textContent = `${data.total_unread} unread`;
-  document.querySelector('.stat.saved').textContent = `${data.total_saved} saved`;
-  const total = data.articles.length;
-  document.querySelector('.stat.total').textContent = `${total} total`;
+function updateStats() {
+  document.querySelector('.stat.unread').textContent = `${stats.unread.toLocaleString()} unread`;
+  document.querySelector('.stat.saved').textContent = `${stats.saved.toLocaleString()} saved`;
+  document.querySelector('.stat.total').textContent = `${articles.length} shown`;
 }
 
-function populateSourceFilter(bySource) {
+// How the server counts these: everything not marked read counts as unread
+// (a saved article stays in the unread feed until it is read).
+function stateCounts(state) {
+  return { unread: state !== 'read' ? 1 : 0, saved: state === 'saved' ? 1 : 0 };
+}
+
+// Change an article's state locally and keep the header counts in step
+function setArticleState(art, newState) {
+  const before = stateCounts(art.state);
+  const after = stateCounts(newState);
+  stats.unread += after.unread - before.unread;
+  stats.saved += after.saved - before.saved;
+  art.state = newState;
+  if (newState === 'read') art.read_at = new Date().toISOString();
+  else if (newState === 'unread') art.read_at = null;
+}
+
+function populateSourceFilter(sources) {
   const select = document.getElementById('sourceFilter');
   select.innerHTML = '<option value="">All sources</option>';
-  if (bySource) {
-    Object.keys(bySource).forEach(label => {
-      const option = document.createElement('option');
-      option.value = label;
-      option.textContent = `${label} (${bySource[label]})`;
-      select.appendChild(option);
-    });
+  // With every source listed the picker would be ~70 options on a phone, so
+  // only sources that have something in the current view are offered — plus
+  // whichever one is already selected, so switching views never drops it.
+  for (const source of sources || []) {
+    if (source.count === 0 && source.id !== currentSource) continue;
+    const option = document.createElement('option');
+    option.value = source.id;
+    option.textContent = `${source.label} (${source.count.toLocaleString()})`;
+    select.appendChild(option);
   }
+  // A saved source id that no longer exists falls back to all sources
+  if (currentSource && !(sources || []).some(source => source.id === currentSource)) {
+    currentSource = '';
+    localStorage.removeItem('net-source');
+  }
+  select.value = currentSource;
 }
 
 // --- Filters ---
@@ -226,11 +256,6 @@ function setupFilters() {
   document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
   const activeBtn = document.querySelector(`.filter-btn[data-filter="${currentFilter}"]`);
   if (activeBtn) activeBtn.classList.add('active');
-  
-  // Restore source filter
-  if (currentSource) {
-    document.getElementById('sourceFilter').value = currentSource;
-  }
 
   document.querySelectorAll('.filter-btn').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -238,14 +263,15 @@ function setupFilters() {
       btn.classList.add('active');
       currentFilter = btn.dataset.filter;
       localStorage.setItem('net-filter', currentFilter);
-      renderArticles();
+      loadDashboard();
     });
   });
 
   document.getElementById('sourceFilter').addEventListener('change', (e) => {
     currentSource = e.target.value;
-    localStorage.setItem('net-source', currentSource);
-    renderArticles();
+    if (currentSource) localStorage.setItem('net-source', currentSource);
+    else localStorage.removeItem('net-source');
+    loadDashboard();
   });
 }
 
@@ -290,7 +316,7 @@ function filterArticles() {
   }
 
   if (currentSource) {
-    filtered = filtered.filter(a => a.source_label === currentSource);
+    filtered = filtered.filter(a => a.source_id === currentSource);
   }
 
   return filtered;
@@ -301,13 +327,15 @@ function renderArticles() {
   const emptyEl = document.getElementById('empty');
   const filtered = filterArticles();
 
-  // Always update stats from the local array (not the API, which counts all DB rows)
-  updateStatsFromArticles();
+  updateStats();
 
   if (filtered.length === 0) {
     container.innerHTML = '';
     emptyEl.style.display = 'block';
-    if (articles.length === 0) {
+    if (currentSource || currentFilter !== 'all') {
+      emptyEl.innerHTML = '<p>Nothing here for this filter.</p><button id="btnClearFilter" class="btn-fetch">Show everything</button>';
+      document.getElementById('btnClearFilter')?.addEventListener('click', resetFilters);
+    } else if (articles.length === 0) {
       emptyEl.innerHTML = '<p>No articles yet. Pull up your net!</p><button id="btnFetch" class="btn-fetch">Fetch Now</button>';
       document.getElementById('btnFetch')?.addEventListener('click', triggerFetch);
     } else {
@@ -331,7 +359,7 @@ function renderArticles() {
       if (state !== 'read') {
         await markRead([id]);
         const art = articles.find(a => a.id === id);
-        if (art) { art.state = 'read'; art.read_at = new Date().toISOString(); }
+        if (art) setArticleState(art, 'read');
         renderArticles();
       }
     });
@@ -343,12 +371,10 @@ function renderArticles() {
       if (!art) return;
       if (art.state === 'read' || art.state === 'saved') {
         await markUnread([id]);
-        art.state = 'unread';
-        art.read_at = null;
+        setArticleState(art, 'unread');
       } else {
         await markRead([id]);
-        art.state = 'read';
-        art.read_at = new Date().toISOString();
+        setArticleState(art, 'read');
       }
       renderArticles();
     });
@@ -360,10 +386,10 @@ function renderArticles() {
       if (!art) return;
       if (art.state === 'saved') {
         await markRead([id]);
-        art.state = 'read';
+        setArticleState(art, 'read');
       } else {
         await saveArticle([id]);
-        art.state = 'saved';
+        setArticleState(art, 'saved');
       }
       renderArticles();
     });
@@ -371,6 +397,17 @@ function renderArticles() {
     // Swipe to dismiss (mark as read on swipe-left)
     setupSwipe(card, id);
   });
+}
+
+function resetFilters() {
+  currentFilter = 'all';
+  currentSource = '';
+  localStorage.setItem('net-filter', 'all');
+  localStorage.removeItem('net-source');
+  document.querySelectorAll('.filter-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.filter === 'all');
+  });
+  loadDashboard();
 }
 
 function renderArticle(a) {
@@ -451,8 +488,7 @@ function setupSwipe(card, articleId) {
       const art = articles.find(a => a.id === articleId);
       if (art && art.state !== 'read') {
         await markRead([articleId]);
-        art.state = 'read';
-        art.read_at = new Date().toISOString();
+        setArticleState(art, 'read');
       }
       setTimeout(() => renderArticles(), 250);
     } else {
@@ -498,13 +534,6 @@ function scoreDot(score) {
   if (score >= 0.15) return '🟡';
   if (score > 0) return '⚪';
   return '';
-}
-
-function updateStatsFromArticles() {
-  const unread = articles.filter(a => a.state !== 'read').length;
-  const saved = articles.filter(a => a.state === 'saved').length;
-  document.querySelector('.stat.unread').textContent = `${unread} unread`;
-  document.querySelector('.stat.saved').textContent = `${saved} saved`;
 }
 
 function showLoading() {
