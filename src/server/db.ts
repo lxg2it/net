@@ -573,6 +573,18 @@ export interface DashboardQuery {
    * offset taken after reading would both skip and repeat articles.
    */
   excludeIds?: string[];
+  /**
+   * The watermark a view is pinned to: only articles fetched at or before this
+   * instant are eligible. A view opened at 09:00 is the feed as it was at
+   * 09:00; anything the next fetch run stores is invisible to it until the
+   * reader refreshes, because the fetch runs every 20 minutes and every new
+   * article becomes source_rank 1, so it lands at the top of the very next
+   * top-up — mid-scroll, below articles hours older than itself. Without the
+   * pin, a reader working through a day's feed is handed new arrivals the
+   * whole time and never reaches the bottom. Inclusive: the newest batch in
+   * the feed at open time is part of the snapshot.
+   */
+  before?: string | null;
 }
 
 export interface SourceOption {
@@ -596,16 +608,19 @@ export interface SourceOption {
  * The state filter is applied BEFORE ranking so read articles do not occupy a
  * source's slots.
  */
-export function getDashboardArticles(
-  query: DashboardQuery = {}
-): Array<NetArticle & { state: string; read_at: string | null; source_label: string }> {
-  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
-  const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
-  const userId = query.userId ?? DEFAULT_USER;
-  const state = query.state ?? 'all';
-
+/**
+ * The WHERE fragment shared by every query that reads the feed the way the
+ * dashboard does — the view, and the count of what arrived after it was
+ * pinned. One builder, so the badge can never count a different population
+ * from the one the view is holding back.
+ *
+ * The caller binds its own user_id parameter BEFORE these: it belongs to the
+ * LEFT JOIN on net_read_state, which is written ahead of the WHERE clause.
+ */
+function articleFilter(query: DashboardQuery): { where: string[]; params: any[] } {
   const where: string[] = [];
-  const params: any[] = [userId];
+  const params: any[] = [];
+  const state = query.state ?? 'all';
 
   if (state === 'unread') {
     // Same rule as the UI's unread view: saved items stay in the feed until read
@@ -621,8 +636,26 @@ export function getDashboardArticles(
     where.push(`a.id NOT IN (${query.excludeIds.map(() => '?').join(',')})`);
     params.push(...query.excludeIds);
   }
+  if (query.before) {
+    // julianday() rather than a text compare: it compares parsed timestamps,
+    // which is the same thing only while every row shares one shape (the
+    // schema default CURRENT_TIMESTAMP is not the ISO string insertArticle
+    // writes, so the two would not sort together as text).
+    where.push('julianday(a.fetched_at) <= julianday(?)');
+    params.push(query.before);
+  }
+  return { where, params };
+}
 
-  params.push(limit, offset);
+export function getDashboardArticles(
+  query: DashboardQuery = {}
+): Array<NetArticle & { state: string; read_at: string | null; source_label: string }> {
+  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
+  const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
+  const userId = query.userId ?? DEFAULT_USER;
+
+  const { where, params: filterParams } = articleFilter(query);
+  const params: any[] = [userId, ...filterParams, limit, offset];
 
   return execAndReturn<NetArticle & { state: string; read_at: string | null; source_label: string }>(
     `WITH ranked AS (
@@ -645,6 +678,46 @@ export function getDashboardArticles(
      LIMIT ? OFFSET ?`,
     params
   );
+}
+
+/**
+ * The instant the feed stands at — the newest arrival in it, which is what a
+ * view pins itself to when it opens (see DashboardQuery.before).
+ *
+ * Read from the row that holds the latest timestamp rather than MAX(fetched_at)
+ * as text: the text maximum of mixed timestamp shapes is not the latest one.
+ * Null only when there are no articles at all.
+ */
+export function getFeedSnapshot(): string | null {
+  const row = execOne<{ fetched_at: string }>(
+    'SELECT fetched_at FROM net_articles ORDER BY julianday(fetched_at) DESC LIMIT 1'
+  );
+  return row?.fetched_at ?? null;
+}
+
+/**
+ * How many articles have arrived since a view pinned its watermark: exactly
+ * the articles that view is holding back from the reader, filtered the same
+ * way the view is. Drives the "N new" badge on the refresh button.
+ */
+export function countNewSince(
+  before: string,
+  query: Omit<DashboardQuery, 'limit' | 'offset' | 'excludeIds' | 'before'> = {}
+): number {
+  const userId = query.userId ?? DEFAULT_USER;
+  const { where, params } = articleFilter(query);
+  where.push('julianday(a.fetched_at) > julianday(?)');
+  params.push(before);
+
+  const row = execOne<{ c: number }>(
+    `SELECT COUNT(*) AS c
+       FROM net_articles a
+       JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1
+       LEFT JOIN net_read_state rs ON rs.article_id = a.id AND rs.user_id = ?
+       WHERE ${where.join(' AND ')}`,
+    [userId, ...params]
+  );
+  return row?.c ?? 0;
 }
 
 export function getArticleStats(userId: string = DEFAULT_USER): { total: number; unread: number; saved: number } {
@@ -676,7 +749,8 @@ export function getArticleStats(userId: string = DEFAULT_USER): { total: number;
 /** Enabled sources with how many articles each has in the current state filter. */
 export function getSourceList(
   userId: string = DEFAULT_USER,
-  state: DashboardState = 'all'
+  state: DashboardState = 'all',
+  before: string | null = null
 ): SourceOption[] {
   // The state filter belongs inside the COUNT, not in WHERE: a WHERE clause on
   // the read-state join drops every source that has nothing in this view,
@@ -688,15 +762,27 @@ export function getSourceList(
         ? "COUNT(CASE WHEN rs.state = 'saved' THEN 1 END)"
         : 'COUNT(a.id)';
 
+  // A pinned view counts only what it can show: with a watermark, the newest
+  // arrivals sit outside its snapshot, so counting them would offer a source
+  // with N articles and then hand the reader fewer.
+  const params: any[] = [];
+  let joinBefore = '';
+  if (before) {
+    // bound before userId: the articles join is written ahead of the read-state join
+    joinBefore = 'AND julianday(a.fetched_at) <= julianday(?)';
+    params.push(before);
+  }
+  params.push(userId);
+
   return execAndReturn<SourceOption>(
     `SELECT s.id AS id, s.label AS label, s.source_type AS source_type, ${counted} AS count
      FROM net_sources s
-     LEFT JOIN net_articles a ON a.source_id = s.id
+     LEFT JOIN net_articles a ON a.source_id = s.id ${joinBefore}
      LEFT JOIN net_read_state rs ON rs.article_id = a.id AND rs.user_id = ?
      WHERE s.enabled = 1
      GROUP BY s.id
      ORDER BY s.label COLLATE NOCASE`,
-    [userId]
+    params
   );
 }
 

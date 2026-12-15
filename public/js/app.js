@@ -25,6 +25,13 @@ let feedExhausted = false;
 // not append its results to the new view.
 let viewGeneration = 0;
 
+// The feed this page is reading, pinned to the moment it was opened: the
+// server's `snapshot`, sent back on every top-up so newly fetched articles
+// wait for a refresh instead of arriving under a reader who is working
+// through older ones. Only a reload, the refresh button or a fetch starts a
+// new one — switching filter does not, because that is not a refresh.
+let feedSnapshot = null;
+
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
   // Persist defaults if not previously set
@@ -281,19 +288,27 @@ function escapeHtml(s) {
 }
 
 // --- API Calls ---
-async function loadDashboard() {
+// `fresh` opens a new snapshot — the feed as it is now. Without it the view
+// keeps the one this page opened with, so a filter switch or a source change
+// reads the same feed just as a top-up does.
+async function loadDashboard({ fresh = false } = {}) {
   viewGeneration++;
   feedExhausted = false;
+  if (fresh) feedSnapshot = null;
   showLoading();
   try {
     // The state and source filters are applied by the server, so the window
     // is filled from the whole database rather than from one latest-100 slice.
     const params = new URLSearchParams({ limit: String(FEED_WINDOW), state: currentFilter });
     if (currentSource) params.set('source', currentSource);
+    if (feedSnapshot) params.set('before', feedSnapshot);
     const res = await fetch(`${API}/dashboard?${params}`);
     const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     articles = data.articles;
     stats = { unread: data.total_unread, saved: data.total_saved };
+    feedSnapshot = data.snapshot || feedSnapshot;
+    setNewerCount(data.newer || 0);
     populateSourceFilter(data.sources);
     // A fresh view has no undo to offer: the article it would restore may no
     // longer be in `articles`.
@@ -303,6 +318,39 @@ async function loadDashboard() {
     console.error('Failed to load dashboard:', err);
   }
   hideLoading();
+}
+
+// --- New-arrival badge ---
+// The articles that have arrived since this view was opened, held back until a
+// refresh. Shown as a count on the refresh button, because a feed that has
+// silently stopped growing is indistinguishable from a feed with nothing new
+// in it.
+let newerCount = 0;
+
+function setNewerCount(n) {
+  newerCount = Math.max(0, Math.trunc(Number(n) || 0));
+  const badge = document.getElementById('newBadge');
+  const btn = document.getElementById('btnRefresh');
+  if (!badge || !btn) return;
+  badge.textContent = newerCount > 99 ? '99+' : String(newerCount);
+  badge.style.display = newerCount > 0 ? 'flex' : 'none';
+  btn.title = newerCount > 0
+    ? `${newerCount} new since you opened this feed — refresh to include them`
+    : 'Refresh feed';
+}
+
+async function refreshNewerCount() {
+  if (!feedSnapshot) return;
+  try {
+    const params = new URLSearchParams({ before: feedSnapshot, state: currentFilter });
+    if (currentSource) params.set('source', currentSource);
+    const res = await fetch(`${API}/newer?${params}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    setNewerCount(data.newer);
+  } catch (err) {
+    // A badge that cannot update is not something the reader needs told.
+  }
 }
 
 // --- Feed top-up ---
@@ -328,6 +376,7 @@ async function loadMoreArticles() {
   loadingMore = true;
   let fresh = [];
   let failed = false;
+  let newer = null;
   try {
     const res = await fetch(`${API}/dashboard/more`, {
       method: 'POST',
@@ -337,12 +386,14 @@ async function loadMoreArticles() {
         state: currentFilter,
         source: currentSource || null,
         exclude: articles.map(a => a.id),
+        before: feedSnapshot,
       }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const known = new Set(articles.map(a => a.id));
     fresh = (data.articles || []).filter(a => !known.has(a.id));
+    if (typeof data.newer === 'number') newer = data.newer;
   } catch (err) {
     failed = true;
     console.error('Failed to load more articles:', err);
@@ -351,6 +402,7 @@ async function loadMoreArticles() {
   // A failed request is retried on the next render; a view that was replaced
   // while this was in flight is left alone.
   if (failed || generation !== viewGeneration) return;
+  if (newer !== null) setNewerCount(newer);
   if (fresh.length < TOP_UP_SIZE) feedExhausted = true;
   if (fresh.length === 0) return;
   articles = articles.concat(fresh);
@@ -387,7 +439,8 @@ async function triggerFetch() {
   try {
     const res = await fetch(`${API}/fetch`, { method: 'POST' });
     const job = await res.json();
-    await loadDashboard();
+    // An explicit fetch is a refresh: the new articles it pulls are the point
+    await loadDashboard({ fresh: true });
   } catch (err) {
     console.error('Fetch failed:', err);
     emptyEl.innerHTML = '<p>Fetch failed. Check server logs.</p>';
@@ -481,8 +534,14 @@ function setupToolbar() {
 }
 
 function setupRefresh() {
-  document.getElementById('btnRefresh').addEventListener('click', loadDashboard);
+  document.getElementById('btnRefresh').addEventListener('click', () => loadDashboard({ fresh: true }));
   document.getElementById('btnFetch')?.addEventListener('click', triggerFetch);
+  // A tab that was hidden for an hour comes back to a feed whose snapshot is
+  // an hour old: ask what has arrived since, so the badge is current before
+  // the reader starts rather than only after the next top-up.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refreshNewerCount();
+  });
 }
 
 // --- Font size ---

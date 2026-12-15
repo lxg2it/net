@@ -71,6 +71,15 @@ export interface DashboardData {
   total_saved: number;
   articles: ArticleListItem[];
   sources: SourceOption[];
+  /**
+   * The watermark this view is pinned to: the feed as it stood when it was
+   * opened. The client sends it back as `before` on every top-up, so what the
+   * view shows stops changing except by reading, and new arrivals wait for a
+   * refresh.
+   */
+  snapshot: string | null;
+  /** Articles that have arrived since the pin and are hidden by it. */
+  newer: number;
 }
 
 export interface FetchJob {

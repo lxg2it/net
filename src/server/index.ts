@@ -3,7 +3,7 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken } from './db';
+import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken, getFeedSnapshot, countNewSince } from './db';
 import type { DashboardState } from './db';
 import { runFetchAll } from '../fetchers/orchestrator';
 import type { DashboardData } from '../types';
@@ -164,6 +164,18 @@ function parseStateFilter(raw: unknown): DashboardState {
   return raw === 'unread' || raw === 'saved' ? raw : 'all';
 }
 
+// The watermark a view sends back as `before` (or `snapshot` on the way out).
+// It round-trips through a browser, so it is parsed and normalised rather than
+// handed straight to julianday(): a value that will not parse compares against
+// NULL and would return an empty feed, which reads as "nothing to read" rather
+// than as a bad parameter. Unusable means no pin — the view gets a fresh
+// snapshot, the same as a refresh.
+function parseSnapshot(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
 // A whole loaded window is sent with every top-up; past this the request is
 // refused rather than silently truncated, because a dropped id comes back as a
 // duplicate and looks like the end of the feed.
@@ -182,22 +194,31 @@ function serializeArticles(rows: ReturnType<typeof getDashboardArticles>): Dashb
 }
 
 // GET /api/dashboard — main dashboard data
+//
+// With no `before` the view opens on the feed as it is now: the snapshot is
+// taken FIRST and the window read through it, so the batch that arrives a
+// millisecond later belongs to the next refresh rather than to this view.
 app.get('/api/dashboard', (req, res) => {
   try {
     const limit = parseInt(req.query.limit as string) || 50;
     const offset = parseInt(req.query.offset as string) || 0;
     const state = parseStateFilter(req.query.state);
     const sourceId = (req.query.source as string) || null;
+    const pinned = parseSnapshot(req.query.before);
+    const snapshot = pinned ?? getFeedSnapshot();
 
-    const articles = getDashboardArticles({ limit, offset, userId: req.userId!, state, sourceId });
+    const articles = getDashboardArticles({ limit, offset, userId: req.userId!, state, sourceId, before: snapshot });
     const stats = getArticleStats(req.userId!);
-    const sources = getSourceList(req.userId!, state);
+    const sources = getSourceList(req.userId!, state, snapshot);
+    const newer = pinned ? countNewSince(pinned, { userId: req.userId!, state, sourceId }) : 0;
 
     const data: DashboardData = {
       total_unread: stats.unread,
       total_saved: stats.saved,
       articles: serializeArticles(articles),
       sources,
+      snapshot,
+      newer,
     };
 
     res.json(data);
@@ -220,6 +241,9 @@ app.post('/api/dashboard/more', (req, res) => {
     if (excludeIds.length > MAX_EXCLUDE_IDS) {
       return res.status(400).json({ error: `exclude is limited to ${MAX_EXCLUDE_IDS} ids (got ${excludeIds.length})` });
     }
+    // The watermark the view opened with, so a top-up continues the feed the
+    // reader is in rather than the one the server has now.
+    const before = parseSnapshot(body.before);
 
     const articles = getDashboardArticles({
       limit,
@@ -228,8 +252,26 @@ app.post('/api/dashboard/more', (req, res) => {
       state,
       sourceId,
       excludeIds,
+      before,
     });
-    res.json({ articles: serializeArticles(articles) });
+    const newer = before ? countNewSince(before, { userId: req.userId!, state, sourceId }) : 0;
+    res.json({ articles: serializeArticles(articles), newer });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/newer — how many articles have arrived since a view was pinned,
+// for the badge on the refresh button. The page asks when it becomes visible
+// again after being hidden, which is the moment a reader who left the tab
+// comes back to it.
+app.get('/api/newer', (req, res) => {
+  try {
+    const before = parseSnapshot(req.query.before);
+    if (!before) return res.json({ newer: 0 });
+    const state = parseStateFilter(req.query.state);
+    const sourceId = (req.query.source as string) || null;
+    res.json({ newer: countNewSince(before, { userId: req.userId!, state, sourceId }) });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
