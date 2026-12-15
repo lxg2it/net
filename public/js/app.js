@@ -356,7 +356,7 @@ async function refreshNewerCount() {
 // --- Feed top-up ---
 // Called from renderArticles with how many articles the current view shows.
 // The server is asked for the next slice EXCLUDING everything already loaded,
-// so what comes back continues the same round-robin order no matter how many
+// so what comes back continues the same newest-first order no matter how many
 // of the loaded ones have been read since.
 function maybeTopUp(visibleCount) {
   if (loadingMore || feedExhausted) return;

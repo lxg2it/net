@@ -565,24 +565,23 @@ export interface DashboardQuery {
   state?: DashboardState;
   sourceId?: string | null;
   /**
-   * Articles the client already holds. They are excluded BEFORE ranking, so the
-   * query returns the next slice of the same round-robin order rather than a
-   * position in it. Offsets cannot do that here: source_rank is computed over
-   * the filtered set, so marking an article read renumbers every source's
-   * remaining articles AND reshuffles the interleave between sources — an
-   * offset taken after reading would both skip and repeat articles.
+   * Articles the client already holds. Excluded before the LIMIT, so the query
+   * returns the next slice of the feed from where the client's window ends.
+   * An OFFSET cannot do that here: marking an article read removes it from the
+   * filtered set, so every article below it moves up one and an offset taken
+   * after reading would skip the article that moved into the slot.
    */
   excludeIds?: string[];
   /**
    * The watermark a view is pinned to: only articles fetched at or before this
    * instant are eligible. A view opened at 09:00 is the feed as it was at
    * 09:00; anything the next fetch run stores is invisible to it until the
-   * reader refreshes, because the fetch runs every 20 minutes and every new
-   * article becomes source_rank 1, so it lands at the top of the very next
-   * top-up — mid-scroll, below articles hours older than itself. Without the
-   * pin, a reader working through a day's feed is handed new arrivals the
-   * whole time and never reaches the bottom. Inclusive: the newest batch in
-   * the feed at open time is part of the snapshot.
+   * reader refreshes. The fetch runs every 20 minutes and the feed is in time
+   * order, so every new article is the newest in it and lands at the top of
+   * the very next top-up — mid-scroll, below articles hours older than
+   * itself. Without the pin, a reader working through a day's feed is handed
+   * new arrivals the whole time and never reaches the bottom. Inclusive: the
+   * newest batch in the feed at open time is part of the snapshot.
    */
   before?: string | null;
 }
@@ -594,20 +593,6 @@ export interface SourceOption {
   count: number;
 }
 
-/**
- * The window the dashboard shows.
- *
- * A plain "most recent N" window is decided by whoever publishes most: one
- * high-volume source can take most of the list and push every quieter source
- * out of it, so the page looks unchanged for days. Instead each source's own
- * recent articles are ranked (source_rank 1 = its newest), and the window is
- * filled round-robin: every source's newest first, then everyone's second
- * newest, and so on. No source can take more than its share, and the top of
- * the list is still "what's newest across everything".
- *
- * The state filter is applied BEFORE ranking so read articles do not occupy a
- * source's slots.
- */
 /**
  * The WHERE fragment shared by every query that reads the feed the way the
  * dashboard does — the view, and the count of what arrived after it was
@@ -647,6 +632,24 @@ function articleFilter(query: DashboardQuery): { where: string[]; params: any[] 
   return { where, params };
 }
 
+/**
+ * The window the dashboard shows: the feed in time order, newest first.
+ *
+ * The order is the article's own date (published, falling back to when it was
+ * fetched) and nothing else. An earlier version ranked each source's articles
+ * (source_rank 1 = its newest) and filled the window round-robin — every
+ * source's newest, then everyone's second newest — so that one high-volume
+ * source could not take the whole window. That did stop the crowding, and it
+ * also put the sources' dates out of order: a source whose newest article is
+ * months old has rank 1 like everyone else, so its old article is served
+ * among the newest items, and the same jump repeats at every rank boundary.
+ * A feed has to read as one list from newest to oldest, so the interleave is
+ * gone; the batching is now the reader's own scrolling.
+ *
+ * Paging is by the client's exclusion list rather than by OFFSET (see
+ * DashboardQuery.excludeIds). The order is a total order on (date, id), so
+ * removing the articles already shown cannot move one that is left.
+ */
 export function getDashboardArticles(
   query: DashboardQuery = {}
 ): Array<NetArticle & { state: string; read_at: string | null; source_label: string }> {
@@ -658,24 +661,17 @@ export function getDashboardArticles(
   const params: any[] = [userId, ...filterParams, limit, offset];
 
   return execAndReturn<NetArticle & { state: string; read_at: string | null; source_label: string }>(
-    `WITH ranked AS (
-       SELECT a.id, a.source_id, a.title, a.url, a.snippet, a.author, a.image_url, a.published_at,
-              a.fetched_at, a.content_hash, a.fingerprint, a.interest_score, a.matched_interests,
-              COALESCE(rs.state, 'unread') AS state,
-              rs.read_at AS read_at,
-              s.label AS source_label,
-              ROW_NUMBER() OVER (
-                PARTITION BY a.source_id
-                ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id
-              ) AS source_rank
+    `SELECT a.id, a.source_id, a.title, a.url, a.snippet, a.author, a.image_url, a.published_at,
+            a.fetched_at, a.content_hash, a.fingerprint, a.interest_score, a.matched_interests,
+            COALESCE(rs.state, 'unread') AS state,
+            rs.read_at AS read_at,
+            s.label AS source_label
        FROM net_articles a
        JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1
        LEFT JOIN net_read_state rs ON rs.article_id = a.id AND rs.user_id = ?
        ${where.length > 0 ? 'WHERE ' + where.join(' AND ') : ''}
-     )
-     SELECT * FROM ranked
-     ORDER BY source_rank ASC, COALESCE(published_at, fetched_at) DESC
-     LIMIT ? OFFSET ?`,
+      ORDER BY julianday(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
+      LIMIT ? OFFSET ?`,
     params
   );
 }
