@@ -32,6 +32,23 @@ function toIsoDate(item: RssParser.Item): string | null {
   return null;
 }
 
+/**
+ * rss-parser parses an <author> that looks structured into { name, email },
+ * so item.author is not always a string. Bound as a SQL parameter an object
+ * throws "Cannot convert object to primitive value" and takes the whole
+ * source down with it (Google AI Blog, every cycle), so the author is reduced
+ * to a name here.
+ */
+function toAuthor(item: RssParser.Item): string | null {
+  const raw = item as RssParser.Item & { author?: unknown };
+  for (const candidate of [raw.creator, raw.author]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
+    const name = (candidate as { name?: unknown } | undefined)?.name;
+    if (typeof name === 'string' && name.trim() !== '') return name.trim();
+  }
+  return null;
+}
+
 interface RawArticle {
   title: string;
   url: string;
@@ -59,7 +76,7 @@ export async function fetchRssSource(
       title: item.title || 'Untitled',
       url: item.link || '',
       snippet: cleanSnippet(item.contentSnippet || item.content || null),
-      author: item.creator || item.author || null,
+      author: toAuthor(item),
       published_at: toIsoDate(item),
     }));
 
