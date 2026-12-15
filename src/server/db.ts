@@ -541,6 +541,15 @@ export interface DashboardQuery {
   userId?: string;
   state?: DashboardState;
   sourceId?: string | null;
+  /**
+   * Articles the client already holds. They are excluded BEFORE ranking, so the
+   * query returns the next slice of the same round-robin order rather than a
+   * position in it. Offsets cannot do that here: source_rank is computed over
+   * the filtered set, so marking an article read renumbers every source's
+   * remaining articles AND reshuffles the interleave between sources — an
+   * offset taken after reading would both skip and repeat articles.
+   */
+  excludeIds?: string[];
 }
 
 export interface SourceOption {
@@ -584,6 +593,10 @@ export function getDashboardArticles(
   if (query.sourceId) {
     where.push('a.source_id = ?');
     params.push(query.sourceId);
+  }
+  if (query.excludeIds && query.excludeIds.length > 0) {
+    where.push(`a.id NOT IN (${query.excludeIds.map(() => '?').join(',')})`);
+    params.push(...query.excludeIds);
   }
 
   params.push(limit, offset);

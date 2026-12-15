@@ -164,6 +164,23 @@ function parseStateFilter(raw: unknown): DashboardState {
   return raw === 'unread' || raw === 'saved' ? raw : 'all';
 }
 
+// A whole loaded window is sent with every top-up; past this the request is
+// refused rather than silently truncated, because a dropped id comes back as a
+// duplicate and looks like the end of the feed.
+const MAX_EXCLUDE_IDS = 1000;
+
+type DashboardArticle = DashboardData['articles'][number];
+
+function serializeArticles(rows: ReturnType<typeof getDashboardArticles>): DashboardArticle[] {
+  return rows.map(a => ({
+    ...a,
+    state: a.state as 'unread' | 'read' | 'saved',
+    matched_interests: typeof a.matched_interests === 'string'
+      ? JSON.parse(a.matched_interests)
+      : a.matched_interests,
+  }));
+}
+
 // GET /api/dashboard — main dashboard data
 app.get('/api/dashboard', (req, res) => {
   try {
@@ -179,17 +196,40 @@ app.get('/api/dashboard', (req, res) => {
     const data: DashboardData = {
       total_unread: stats.unread,
       total_saved: stats.saved,
-      articles: articles.map(a => ({
-        ...a,
-        state: a.state as 'unread' | 'read' | 'saved',
-        matched_interests: typeof a.matched_interests === 'string'
-          ? JSON.parse(a.matched_interests)
-          : a.matched_interests,
-      })),
+      articles: serializeArticles(articles),
       sources,
     };
 
     res.json(data);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// POST /api/dashboard/more — the next slice of the feed, skipping the articles
+// the client already holds. A POST because the exclusion list is the client's
+// whole loaded window (a GET query string would outgrow its limit).
+app.post('/api/dashboard/more', (req, res) => {
+  try {
+    const body = req.body || {};
+    const limit = Math.min(Math.max(parseInt(String(body.limit ?? ''), 10) || 20, 1), 100);
+    const state = parseStateFilter(body.state);
+    const sourceId = typeof body.source === 'string' && body.source ? body.source : null;
+    const rawExclude: unknown[] = Array.isArray(body.exclude) ? body.exclude : [];
+    const excludeIds: string[] = [...new Set(rawExclude.filter((id): id is string => typeof id === 'string'))];
+    if (excludeIds.length > MAX_EXCLUDE_IDS) {
+      return res.status(400).json({ error: `exclude is limited to ${MAX_EXCLUDE_IDS} ids (got ${excludeIds.length})` });
+    }
+
+    const articles = getDashboardArticles({
+      limit,
+      offset: 0,
+      userId: req.userId!,
+      state,
+      sourceId,
+      excludeIds,
+    });
+    res.json({ articles: serializeArticles(articles) });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

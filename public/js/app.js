@@ -8,6 +8,23 @@ let fontSize = localStorage.getItem('net-font-size') || 'medium';
 let articles = [];
 let stats = { unread: 0, saved: 0 };
 
+// The dashboard loads a window of 100 articles. Marking one read takes it out
+// of the unread view without refilling the window, so the feed ran dry after
+// 100 and needed a page refresh. Once the visible list falls to 80, the next
+// 20 articles in the same order are appended.
+const FEED_WINDOW = 100;
+const TOP_UP_AT = 80;
+const TOP_UP_SIZE = 20;
+// Each top-up sends the whole loaded window as the exclusion list, and the
+// server refuses a list longer than 1000. A session that reads this far stops
+// topping up and a refresh starts a fresh window.
+const MAX_LOADED = 1000;
+let loadingMore = false;
+let feedExhausted = false;
+// Bumped by every loadDashboard; a top-up that started before a reload must
+// not append its results to the new view.
+let viewGeneration = 0;
+
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
   // Persist defaults if not previously set
@@ -210,11 +227,13 @@ function escapeHtml(s) {
 
 // --- API Calls ---
 async function loadDashboard() {
+  viewGeneration++;
+  feedExhausted = false;
   showLoading();
   try {
     // The state and source filters are applied by the server, so the window
     // is filled from the whole database rather than from one latest-100 slice.
-    const params = new URLSearchParams({ limit: '100', state: currentFilter });
+    const params = new URLSearchParams({ limit: String(FEED_WINDOW), state: currentFilter });
     if (currentSource) params.set('source', currentSource);
     const res = await fetch(`${API}/dashboard?${params}`);
     const data = await res.json();
@@ -229,6 +248,58 @@ async function loadDashboard() {
     console.error('Failed to load dashboard:', err);
   }
   hideLoading();
+}
+
+// --- Feed top-up ---
+// Called from renderArticles with how many articles the current view shows.
+// The server is asked for the next slice EXCLUDING everything already loaded,
+// so what comes back continues the same round-robin order no matter how many
+// of the loaded ones have been read since.
+function maybeTopUp(visibleCount) {
+  if (loadingMore || feedExhausted) return;
+  // A first load that came back short was the whole feed: nothing to top up.
+  if (articles.length < FEED_WINDOW) return;
+  if (visibleCount > TOP_UP_AT) return;
+  if (articles.length + TOP_UP_SIZE > MAX_LOADED) {
+    feedExhausted = true;
+    return;
+  }
+  loadMoreArticles();
+}
+
+async function loadMoreArticles() {
+  if (loadingMore || feedExhausted) return;
+  const generation = viewGeneration;
+  loadingMore = true;
+  let fresh = [];
+  let failed = false;
+  try {
+    const res = await fetch(`${API}/dashboard/more`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        limit: TOP_UP_SIZE,
+        state: currentFilter,
+        source: currentSource || null,
+        exclude: articles.map(a => a.id),
+      }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const known = new Set(articles.map(a => a.id));
+    fresh = (data.articles || []).filter(a => !known.has(a.id));
+  } catch (err) {
+    failed = true;
+    console.error('Failed to load more articles:', err);
+  }
+  loadingMore = false;
+  // A failed request is retried on the next render; a view that was replaced
+  // while this was in flight is left alone.
+  if (failed || generation !== viewGeneration) return;
+  if (fresh.length < TOP_UP_SIZE) feedExhausted = true;
+  if (fresh.length === 0) return;
+  articles = articles.concat(fresh);
+  renderArticles();
 }
 
 async function markRead(ids) {
@@ -394,6 +465,7 @@ function renderArticles() {
   const filtered = filterArticles();
 
   updateStats();
+  maybeTopUp(filtered.length);
 
   if (filtered.length === 0) {
     container.innerHTML = '';
