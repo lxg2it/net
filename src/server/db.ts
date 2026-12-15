@@ -131,6 +131,23 @@ function saveDb(): void {
   dbMtime = fs.statSync(DB_PATH).mtimeMs;
 }
 
+
+// --- Write batching ---
+// sql.js keeps the whole database in memory, so every run() would otherwise
+// export and rewrite the entire file (tens of MB) — the fetch loop did that on
+// every single INSERT, i.e. hundreds of full-file writes per cycle. Inside a
+// batch the file is written once, at the end.
+let saveBatchDepth = 0;
+
+export function beginSaveBatch(): void {
+  saveBatchDepth++;
+}
+
+export function endSaveBatch(): void {
+  if (saveBatchDepth > 0) saveBatchDepth--;
+  if (saveBatchDepth === 0) saveDb();
+}
+
 function initSchema(): void {
   const schemaPath = path.join(__dirname, '..', '..', 'sql', 'schema.sql');
   if (fs.existsSync(schemaPath)) {
@@ -200,6 +217,31 @@ function runMigrations(): void {
     migrated = true;
   }
 
+  // Migration 4: arXiv's export.arxiv.org RSS host stopped answering (the
+  // feed URL was timing out on every cycle); the same feeds live at
+  // rss.arxiv.org over https.
+  let arxivUpdated = 0;
+  const arxivRows = d.exec(
+    "SELECT id, config FROM net_sources WHERE source_type = 'rss' AND config LIKE '%export.arxiv.org%'"
+  );
+  if (arxivRows.length > 0 && arxivRows[0].values) {
+    for (const row of arxivRows[0].values) {
+      const id = String(row[0]);
+      let config: Record<string, unknown>;
+      try {
+        config = JSON.parse(String(row[1]));
+      } catch {
+        continue;
+      }
+      const url = typeof config.url === 'string' ? config.url : '';
+      if (!url.includes('export.arxiv.org')) continue;
+      config.url = url.replace('http://export.arxiv.org/', 'https://rss.arxiv.org/').replace('https://export.arxiv.org/', 'https://rss.arxiv.org/');
+      d.run('UPDATE net_sources SET config = ? WHERE id = ?', [JSON.stringify(config), id]);
+      arxivUpdated++;
+    }
+    if (arxivUpdated > 0) migrated = true;
+  }
+
   if (migrated) saveDb();
 }
 
@@ -250,7 +292,7 @@ function run(sql: string, params?: any[]): void {
     });
   }
   d.run(query);
-  saveDb();
+  if (saveBatchDepth === 0) saveDb();
 }
 
 // --- Sources ---
@@ -388,30 +430,102 @@ export function getAllInterests(): NetInterest[] {
 
 // --- Dashboard queries ---
 
+export type DashboardState = 'all' | 'unread' | 'saved';
+
+export interface DashboardQuery {
+  limit?: number;
+  offset?: number;
+  userId?: string;
+  state?: DashboardState;
+  sourceId?: string | null;
+}
+
+export interface SourceOption {
+  id: string;
+  label: string;
+  source_type: string;
+  count: number;
+}
+
+/**
+ * The window the dashboard shows.
+ *
+ * A plain "most recent N" window is decided by whoever publishes most: one
+ * high-volume source can take most of the list and push every quieter source
+ * out of it, so the page looks unchanged for days. Instead each source's own
+ * recent articles are ranked (source_rank 1 = its newest), and the window is
+ * filled round-robin: every source's newest first, then everyone's second
+ * newest, and so on. No source can take more than its share, and the top of
+ * the list is still "what's newest across everything".
+ *
+ * The state filter is applied BEFORE ranking so read articles do not occupy a
+ * source's slots.
+ */
 export function getDashboardArticles(
-  limit: number = 50,
-  offset: number = 0,
-  userId: string = DEFAULT_USER
+  query: DashboardQuery = {}
 ): Array<NetArticle & { state: string; read_at: string | null; source_label: string }> {
+  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
+  const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
+  const userId = query.userId ?? DEFAULT_USER;
+  const state = query.state ?? 'all';
+
+  const where: string[] = [];
+  const params: any[] = [userId];
+
+  if (state === 'unread') {
+    // Same rule as the UI's unread view: saved items stay in the feed until read
+    where.push("COALESCE(rs.state, 'unread') <> 'read'");
+  } else if (state === 'saved') {
+    where.push("rs.state = 'saved'");
+  }
+  if (query.sourceId) {
+    where.push('a.source_id = ?');
+    params.push(query.sourceId);
+  }
+
+  params.push(limit, offset);
+
   return execAndReturn<NetArticle & { state: string; read_at: string | null; source_label: string }>(
-    `SELECT a.*, COALESCE(rs.state, 'unread') as state, rs.read_at, s.label as source_label
-     FROM net_articles a
-     LEFT JOIN net_read_state rs ON a.id = rs.article_id AND rs.user_id = '${userId}'
-     JOIN net_sources s ON a.source_id = s.id
-     ORDER BY a.published_at DESC
-     LIMIT ${limit} OFFSET ${offset}`
+    `WITH ranked AS (
+       SELECT a.id, a.source_id, a.title, a.url, a.snippet, a.author, a.published_at,
+              a.fetched_at, a.content_hash, a.fingerprint, a.interest_score, a.matched_interests,
+              COALESCE(rs.state, 'unread') AS state,
+              rs.read_at AS read_at,
+              s.label AS source_label,
+              ROW_NUMBER() OVER (
+                PARTITION BY a.source_id
+                ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id
+              ) AS source_rank
+       FROM net_articles a
+       JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1
+       LEFT JOIN net_read_state rs ON rs.article_id = a.id AND rs.user_id = ?
+       ${where.length > 0 ? 'WHERE ' + where.join(' AND ') : ''}
+     )
+     SELECT * FROM ranked
+     ORDER BY source_rank ASC, COALESCE(published_at, fetched_at) DESC
+     LIMIT ? OFFSET ?`,
+    params
   );
 }
 
 export function getArticleStats(userId: string = DEFAULT_USER): { total: number; unread: number; saved: number } {
-  const totalRow = execOne<{ c: number }>('SELECT COUNT(*) as c FROM net_articles');
+  const totalRow = execOne<{ c: number }>(
+    `SELECT COUNT(*) as c FROM net_articles a
+     JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1`
+  );
   const unreadRow = execOne<{ c: number }>(
     `SELECT COUNT(*) as c FROM net_articles a
-     LEFT JOIN net_read_state rs ON a.id = rs.article_id AND rs.user_id = '${userId}'
-     WHERE rs.state IS NULL OR rs.state = 'unread'`
+     JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1
+     LEFT JOIN net_read_state rs ON rs.article_id = a.id AND rs.user_id = ?
+     WHERE COALESCE(rs.state, 'unread') <> 'read'`,
+    [userId]
   );
   const savedRow = execOne<{ c: number }>(
-    `SELECT COUNT(*) as c FROM net_read_state WHERE state = 'saved' AND user_id = '${userId}'`
+    `SELECT COUNT(*) as c FROM net_read_state rs
+     JOIN net_articles a ON a.id = rs.article_id
+     JOIN net_sources s ON s.id = a.source_id AND s.enabled = 1
+     WHERE rs.state = 'saved' AND rs.user_id = ?`,
+    [userId]
   );
   return {
     total: totalRow?.c || 0,
@@ -420,19 +534,31 @@ export function getArticleStats(userId: string = DEFAULT_USER): { total: number;
   };
 }
 
-export function getCountBySource(): Record<string, number> {
-  const rows = execAndReturn<{ label: string; count: number }>(
-    `SELECT s.label, COUNT(a.id) as count
+/** Enabled sources with how many articles each has in the current state filter. */
+export function getSourceList(
+  userId: string = DEFAULT_USER,
+  state: DashboardState = 'all'
+): SourceOption[] {
+  // The state filter belongs inside the COUNT, not in WHERE: a WHERE clause on
+  // the read-state join drops every source that has nothing in this view,
+  // which is how the saved view ended up offering no sources at all.
+  const counted =
+    state === 'unread'
+      ? "COUNT(CASE WHEN COALESCE(rs.state, 'unread') <> 'read' THEN 1 END)"
+      : state === 'saved'
+        ? "COUNT(CASE WHEN rs.state = 'saved' THEN 1 END)"
+        : 'COUNT(a.id)';
+
+  return execAndReturn<SourceOption>(
+    `SELECT s.id AS id, s.label AS label, s.source_type AS source_type, ${counted} AS count
      FROM net_sources s
      LEFT JOIN net_articles a ON a.source_id = s.id
-     GROUP BY s.id, s.label
-     ORDER BY count DESC`
+     LEFT JOIN net_read_state rs ON rs.article_id = a.id AND rs.user_id = ?
+     WHERE s.enabled = 1
+     GROUP BY s.id
+     ORDER BY s.label COLLATE NOCASE`,
+    [userId]
   );
-  const result: Record<string, number> = {};
-  for (const row of rows) {
-    result[row.label] = row.count;
-  }
-  return result;
 }
 
 // --- Helpers ---

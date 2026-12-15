@@ -1,7 +1,8 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
-import { getDashboardArticles, getCountBySource, getArticleStats, markRead, markSaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken } from './db';
+import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken } from './db';
+import type { DashboardState } from './db';
 import { runFetchAll } from '../fetchers/orchestrator';
 import type { DashboardData } from '../types';
 
@@ -137,15 +138,21 @@ app.post('/api/admin/users/:id/rotate-token', requireAdmin, (req, res) => {
   }
 });
 
+function parseStateFilter(raw: unknown): DashboardState {
+  return raw === 'unread' || raw === 'saved' ? raw : 'all';
+}
+
 // GET /api/dashboard — main dashboard data
 app.get('/api/dashboard', (req, res) => {
   try {
     const limit = parseInt(req.query.limit as string) || 50;
     const offset = parseInt(req.query.offset as string) || 0;
+    const state = parseStateFilter(req.query.state);
+    const sourceId = (req.query.source as string) || null;
 
-    const articles = getDashboardArticles(limit, offset, req.userId!);
+    const articles = getDashboardArticles({ limit, offset, userId: req.userId!, state, sourceId });
     const stats = getArticleStats(req.userId!);
-    const bySource = getCountBySource();
+    const sources = getSourceList(req.userId!, state);
 
     const data: DashboardData = {
       total_unread: stats.unread,
@@ -157,7 +164,7 @@ app.get('/api/dashboard', (req, res) => {
           ? JSON.parse(a.matched_interests)
           : a.matched_interests,
       })),
-      by_source: bySource,
+      sources,
     };
 
     res.json(data);
@@ -171,18 +178,10 @@ app.get('/api/articles', (req, res) => {
   try {
     const limit = parseInt(req.query.limit as string) || 50;
     const offset = parseInt(req.query.offset as string) || 0;
-    const state = req.query.state as string | undefined; // 'unread', 'read', 'saved'
+    const state = parseStateFilter(req.query.state);
+    const sourceId = (req.query.source as string) || null;
 
-    // Simplified: using the dashboard query for now
-    let articles = getDashboardArticles(limit + offset, 0);
-
-    if (state) {
-      articles = articles.filter(a => a.state === state);
-    }
-
-    // Manual offset/filter
-    articles = articles.slice(offset, offset + limit);
-
+    const articles = getDashboardArticles({ limit, offset, userId: req.userId!, state, sourceId });
     res.json(articles);
   } catch (err: any) {
     res.status(500).json({ error: err.message });

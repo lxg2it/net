@@ -33,7 +33,7 @@ export async function fetchHackerNewsSource(
 
   try {
     // Get top story IDs
-    const topResponse = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json');
+    const topResponse = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json', { timeout: 15000 });
     if (!topResponse.ok) {
       return { found: 0, new: 0, duplicate: 0, error: `HTTP ${topResponse.status}` };
     }
@@ -47,7 +47,7 @@ export async function fetchHackerNewsSource(
 
     for (const id of topIds) {
       const itemUrl = `https://hacker-news.firebaseio.com/v0/item/${id}.json`;
-      const itemResponse = await fetch(itemUrl);
+      const itemResponse = await fetch(itemUrl, { timeout: 15000 });
 
       if (!itemResponse.ok) continue;
 

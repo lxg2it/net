@@ -58,11 +58,18 @@ export interface FetchResult {
   error?: string;
 }
 
+export interface SourceOption {
+  id: string;
+  label: string;
+  source_type: string;
+  count: number;
+}
+
 export interface DashboardData {
   total_unread: number;
   total_saved: number;
   articles: ArticleListItem[];
-  by_source: Record<string, number>;
+  sources: SourceOption[];
 }
 
 export interface FetchJob {
