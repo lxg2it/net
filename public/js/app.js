@@ -87,9 +87,16 @@ async function undoLastRead() {
   if (!item) return;
   hideUndoToast();
   const art = articles.find(a => a.id === item.id);
-  await markUnread([item.id]);
-  if (art) setArticleState(art, 'unread', art.saved);
-  renderArticles();
+  if (art) {
+    setArticleState(art, 'unread', art.saved);
+    renderArticles();
+  }
+  const ok = await markUnread([item.id]);
+  if (!ok && art && art.state === 'unread') {
+    setArticleState(art, 'read', art.saved);
+    renderArticles();
+    showFlash('Could not undo — try again');
+  }
 }
 
 // --- Copy link ---
@@ -149,11 +156,23 @@ async function copyArticleLink(url) {
 
 // Mark one article read, remembering how to put it back. A saved article
 // stays saved: the two are independent.
-async function markArticleRead(art) {
+//
+// The page is updated BEFORE the write is sent. Waiting for the response left
+// a swiped card sitting there, invisible, still holding its space for as long
+// as the round trip took. A write that fails puts the article back as it was
+// and says so. `render` is false for the swipe, which re-renders once its
+// slide-out animation has finished.
+async function markArticleRead(art, { render = true } = {}) {
   if (!art || art.state === 'read') return;
   recordUndo(art);
-  await markRead([art.id]);
   setArticleState(art, 'read', art.saved);
+  if (render) renderArticles();
+  const ok = await markRead([art.id]);
+  if (!ok && art.state === 'read') {
+    setArticleState(art, 'unread', art.saved);
+    renderArticles();
+    showFlash('Could not mark as read — try again');
+  }
 }
 
 // --- Admin: user management ---
@@ -405,36 +424,36 @@ async function loadMoreArticles() {
   renderArticles();
 }
 
-async function markRead(ids) {
-  await fetch(`${API}/mark-read`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ article_ids: ids }),
-  });
+// Every write returns true only if the server accepted it, so the caller can
+// put back the local change it already showed.
+async function postJSON(path, body) {
+  try {
+    const res = await fetch(`${API}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return res.ok;
+  } catch (err) {
+    console.error(`POST ${path} failed:`, err);
+    return false;
+  }
 }
 
-async function markUnread(ids) {
-  await fetch(`${API}/mark-unread`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ article_ids: ids }),
-  });
+function markRead(ids) {
+  return postJSON('/mark-read', { article_ids: ids });
 }
 
-async function saveArticle(ids) {
-  await fetch(`${API}/save`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ article_ids: ids }),
-  });
+function markUnread(ids) {
+  return postJSON('/mark-unread', { article_ids: ids });
 }
 
-async function unsaveArticle(ids) {
-  await fetch(`${API}/unsave`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ article_ids: ids }),
-  });
+function saveArticle(ids) {
+  return postJSON('/save', { article_ids: ids });
+}
+
+function unsaveArticle(ids) {
+  return postJSON('/unsave', { article_ids: ids });
 }
 
 async function triggerFetch() {
@@ -625,23 +644,28 @@ function renderArticles() {
       const art = articles.find(a => a.id === id);
       if (art && art.state !== 'read') {
         await markArticleRead(art);
-        renderArticles();
       }
     });
 
     // Read button: a toggle on read vs not-read. A saved article is not read,
-    // so the button there marks it read, exactly as its label says.
+    // so the button there marks it read, exactly as its label says. Like
+    // everything else here the page moves first and the write follows.
     card.querySelector('.read-btn')?.addEventListener('click', async (e) => {
       e.stopPropagation();
       const art = articles.find(a => a.id === id);
       if (!art) return;
       if (art.state === 'read') {
-        await markUnread([id]);
         setArticleState(art, 'unread', art.saved);
+        renderArticles();
+        const ok = await markUnread([id]);
+        if (!ok && art.state === 'unread') {
+          setArticleState(art, 'read', art.saved);
+          renderArticles();
+          showFlash('Could not mark as unread — try again');
+        }
       } else {
         await markArticleRead(art);
       }
-      renderArticles();
     });
 
     // Save button: the star only ever toggles saved-ness. Reading or unreading
@@ -651,14 +675,17 @@ function renderArticles() {
       e.stopPropagation();
       const art = articles.find(a => a.id === id);
       if (!art) return;
-      if (art.saved) {
-        await unsaveArticle([id]);
-        setArticleState(art, art.state, false);
-      } else {
-        await saveArticle([id]);
-        setArticleState(art, art.state, true);
-      }
+      const wasSaved = !!art.saved;
+      setArticleState(art, art.state, !wasSaved);
       renderArticles();
+      const ok = wasSaved ? await unsaveArticle([id]) : await saveArticle([id]);
+      // Put it back only if the star is still where this click left it: a
+      // second click may have moved it again while the first write was out.
+      if (!ok && !!art.saved === !wasSaved) {
+        setArticleState(art, art.state, wasSaved);
+        renderArticles();
+        showFlash(wasSaved ? 'Could not unsave — try again' : 'Could not save — try again');
+      }
     });
 
     // Copy link button (desktop; hidden on touch, where long press does it)
@@ -840,8 +867,11 @@ function setupSwipe(card, articleId) {
     card.style.transform = `translateX(${dx < 0 ? '-' : ''}100%)`;
     card.style.opacity = '0';
     const art = articles.find(a => a.id === articleId);
+    // Read state moves now; the write goes out behind it and must not hold
+    // the list up. The list is re-rendered when the card has finished sliding
+    // out, which is when the next article moves into its place.
     if (art && art.state !== 'read') {
-      await markArticleRead(art);
+      markArticleRead(art, { render: false });
     }
     setTimeout(() => renderArticles(), 250);
   });
