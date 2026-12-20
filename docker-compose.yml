@@ -5,6 +5,15 @@ services:
     restart: unless-stopped
     ports:
       - "3006:3006"
+    # /api/health runs a real query. On 2026-12-19 the server accepted
+    # connections and 500'd every request for 11 hours; a check that only asks
+    # whether the port is open calls that healthy.
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3006/api/health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     volumes:
       - net_data:/app/data
     environment:

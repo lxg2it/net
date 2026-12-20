@@ -3,7 +3,7 @@ import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
-import { getDashboardArticles, getSourceList, getArticleStats, markRead, markSaved, markUnsaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken, getFeedSnapshot, countNewSince } from './db';
+import { getDashboardArticles, getSourceList, getArticleStats, pingDatabase, markRead, markSaved, markUnsaved, markUnread, initDb, getUserByToken, createUser, listUsers, deleteUser, getUserByUsername, rotateUserToken, getFeedSnapshot, countNewSince } from './db';
 import type { DashboardState } from './db';
 import { runFetchAll } from '../fetchers/orchestrator';
 import type { DashboardData } from '../types';
@@ -300,6 +300,19 @@ app.get('/api/stats', (req, res) => {
     res.json(stats);
   } catch (err: any) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/health — a liveness check that touches the database. The server
+// answered connections happily for 11 hours on 2026-12-19 while every query
+// failed with "bad parameter or other API misuse", so "the process is up" is
+// not the question this answers.
+app.get('/api/health', (req, res) => {
+  try {
+    const { articles } = pingDatabase();
+    res.json({ ok: true, articles });
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err.message });
   }
 });
 

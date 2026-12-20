@@ -331,8 +331,26 @@ async function loadDashboard({ fresh = false } = {}) {
     renderArticles();
   } catch (err) {
     console.error('Failed to load dashboard:', err);
+    showLoadError();
   }
   hideLoading();
+}
+
+// A failed load used to leave the page blank — the spinner went away and
+// nothing replaced it, which reads as "there are no articles" rather than
+// "the server is broken". Measured 2026-12-19: every request 500'd for 11
+// hours and the feed just looked empty.
+function showLoadError() {
+  if (articles.length > 0) {
+    showFlash('Could not reach the server — showing the feed you last loaded');
+    return;
+  }
+  const container = document.getElementById('articlesList');
+  const emptyEl = document.getElementById('empty');
+  container.innerHTML = '';
+  emptyEl.style.display = 'block';
+  emptyEl.innerHTML = '<p>The feed could not be loaded — the server returned an error.</p><button id="btnRetryLoad" class="btn-fetch">Try again</button>';
+  document.getElementById('btnRetryLoad')?.addEventListener('click', () => loadDashboard());
 }
 
 // --- New-arrival badge ---

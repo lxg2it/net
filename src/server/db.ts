@@ -79,6 +79,7 @@ export async function initDb(): Promise<void> {
       db = new SQL.Database(buffer);
       // Verify the DB is functional before committing to it
       db.exec('SELECT 1');
+      lastGoodSnapshot = buffer;
     } catch (err: any) {
       console.error(`[net] Database corrupted, creating fresh: ${DB_PATH}`, err.message);
       // Backup the corrupt file for forensic analysis
@@ -110,6 +111,7 @@ function reloadIfStale(): void {
       newDb.run('PRAGMA foreign_keys = ON');
       db = newDb;
       dbMtime = fileMtime;
+      lastGoodSnapshot = buffer;
     } catch (err: any) {
       console.error(`[net] Reload failed, keeping in-memory DB. Corrupt file reverted.`, err.message);
       // Don't replace the working in-memory DB with a corrupt file
@@ -123,11 +125,93 @@ function getDb(): Database {
   return db;
 }
 
+// --- Handle recovery ---
+//
+// sql.js's export() is not exception-safe. It CLOSES the database, reads the
+// file out of the Emscripten filesystem, then reopens it — so if the middle
+// step throws, the handle is left closed and every later query answers
+// SQLITE_MISUSE ("bad parameter or other API misuse") for the life of the
+// process. Measured live 2026-12-19: a fetch threw "memory access out of
+// bounds", every request from then on returned 500, and the site stayed dead
+// for 11 hours until the container was restarted. Nothing in the app could
+// tell, because "the handle is closed" and "the query is wrong" look the same
+// from the outside.
+//
+// So: treat those messages as "the handle is gone" rather than as a failed
+// statement. Rebuild the handle from the last copy known to be good and carry
+// on; if no copy works, exit — the container restarts and reloads from disk,
+// which is a recovery the process cannot do for itself.
+const FATAL_HANDLE_ERRORS = [
+  'memory access out of bounds',
+  'bad parameter or other API misuse',
+  'unable to close due to unfinalized statements',
+];
+
+// Thrown when the handle was lost during a SAVE rather than during the write:
+// the statement itself succeeded, so the caller has to re-apply it to the
+// recovered database (the recovered copy predates it).
+class HandleLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HandleLostError';
+  }
+}
+
+function isFatalHandleError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return FATAL_HANDLE_ERRORS.some(m => msg.includes(m));
+}
+
+// The bytes of the most recent successful export. In memory rather than on
+// disk because the file may hold a LATER state than the handle being rebuilt.
+let lastGoodSnapshot: Uint8Array | null = null;
+
+function recoverDatabase(reason: string): void {
+  console.error(`[net] Database handle is unusable (${reason}) — rebuilding from the last good copy`);
+  const candidates: Uint8Array[] = [];
+  if (lastGoodSnapshot) candidates.push(lastGoodSnapshot);
+  try {
+    candidates.push(new Uint8Array(fs.readFileSync(DB_PATH)));
+  } catch {
+    // Nothing on disk to fall back on; the snapshot is all there is.
+  }
+
+  for (const bytes of candidates) {
+    if (!SQL) break;
+    try {
+      const fresh = new SQL.Database(bytes);
+      fresh.exec('SELECT 1');
+      fresh.run('PRAGMA foreign_keys = ON');
+      db = fresh;
+      console.error('[net] Database recovered. Writes made since the last save were lost; serving again.');
+      return;
+    } catch (err: any) {
+      console.error(`[net] Recovery copy rejected: ${err.message}`);
+    }
+  }
+
+  console.error('[net] No usable database — exiting so the container restarts');
+  process.exit(1);
+}
+
 function saveDb(): void {
   if (!db) return;
-  const data = db.export();
+  let data: Uint8Array;
+  try {
+    data = db.export();
+  } catch (err: any) {
+    recoverDatabase(`export: ${err.message}`);
+    throw new HandleLostError(err.message);
+  }
   const buffer = Buffer.from(data);
-  fs.writeFileSync(DB_PATH, buffer);
+  // A copy, not the Uint8Array sql.js handed back: that one may be a view into
+  // the Emscripten heap, which later growth invalidates.
+  lastGoodSnapshot = buffer;
+  // Write beside the file and rename, so a failure mid-write cannot leave a
+  // half-written database as the only thing on disk to recover from.
+  const tmpPath = DB_PATH + '.tmp';
+  fs.writeFileSync(tmpPath, buffer);
+  fs.renameSync(tmpPath, DB_PATH);
   dbMtime = fs.statSync(DB_PATH).mtimeMs;
   // sql.js closes and reopens the database inside export(), and the reopen
   // comes back with default PRAGMAs: foreign_keys reads 0 again afterwards.
@@ -320,20 +404,30 @@ function rowsToObjects<T>(result: QueryExecResult | null): T[] {
   });
 }
 
+function interpolate(sql: string, params?: any[]): string {
+  if (!params || params.length === 0) return sql;
+  let idx = 0;
+  return sql.replace(/\?/g, () => {
+    const val = params[idx++];
+    if (val === null || val === undefined) return 'NULL';
+    if (typeof val === 'number') return String(val);
+    return `'${String(val).replace(/'/g, "''")}'`;
+  });
+}
+
 function execAndReturn<T>(sql: string, params?: any[]): T[] {
-  const d = getDb();
-  let query = sql;
-  if (params && params.length > 0) {
-    let idx = 0;
-    query = sql.replace(/\?/g, () => {
-      const val = params[idx++];
-      if (val === null || val === undefined) return 'NULL';
-      if (typeof val === 'number') return String(val);
-      return `'${String(val).replace(/'/g, "''")}'`;
-    });
+  const query = interpolate(sql, params);
+  const exec = (): T[] => {
+    const results = getDb().exec(query);
+    return results.length > 0 ? rowsToObjects<T>(results[0]) as T[] : [];
+  };
+  try {
+    return exec();
+  } catch (err) {
+    if (!isFatalHandleError(err)) throw err;
+    recoverDatabase(`query: ${(err as Error).message}`);
+    return exec();
   }
-  const results = d.exec(query);
-  return results.length > 0 ? rowsToObjects<T>(results[0]) as T[] : [];
 }
 
 function execOne<T>(sql: string, params?: any[]): T | null {
@@ -342,19 +436,24 @@ function execOne<T>(sql: string, params?: any[]): T | null {
 }
 
 function run(sql: string, params?: any[]): void {
-  const d = getDb();
-  let query = sql;
-  if (params && params.length > 0) {
-    let idx = 0;
-    query = sql.replace(/\?/g, () => {
-      const val = params[idx++];
-      if (val === null || val === undefined) return 'NULL';
-      if (typeof val === 'number') return String(val);
-      return `'${String(val).replace(/'/g, "''")}'`;
-    });
+  const query = interpolate(sql, params);
+  const apply = (): void => {
+    getDb().run(query);
+    if (saveBatchDepth === 0) saveDb();
+  };
+  try {
+    apply();
+  } catch (err) {
+    // Two ways the handle can go under this statement: it failed itself, or it
+    // landed and the save that followed lost the handle. Either way the
+    // recovered database predates this write, so re-applying it is not a
+    // duplicate — and it is the difference between a 500 and the write.
+    if (!(err instanceof HandleLostError) && !isFatalHandleError(err)) throw err;
+    if (!(err instanceof HandleLostError)) {
+      recoverDatabase(`write: ${(err as Error).message}`);
+    }
+    apply();
   }
-  d.run(query);
-  if (saveBatchDepth === 0) saveDb();
 }
 
 // --- Sources ---
@@ -779,6 +878,14 @@ export function countNewSince(
     [userId, ...params]
   );
   return row?.c ?? 0;
+}
+
+// Runs a query the database actually has to answer. A health check that only
+// proves Express is listening reported healthy through the whole of the
+// 2026-12-19 outage, when the sql.js handle was closed and every route 500'd.
+export function pingDatabase(): { articles: number } {
+  const row = execOne<{ c: number }>('SELECT COUNT(*) AS c FROM net_articles');
+  return { articles: row?.c ?? 0 };
 }
 
 export function getArticleStats(userId: string = DEFAULT_USER): { total: number; unread: number; saved: number } {
